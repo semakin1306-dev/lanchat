@@ -1,0 +1,24 @@
+# Переводы строк заданы явно, а не отданы на усмотрение core.autocrlf.
+#
+# Критично для install-linux.sh / uninstall-linux.sh: с CRLF bash под Ubuntu
+# падает на первой же строке («bad interpreter: /usr/bin/env bash^M»), причём
+# сообщение об ошибке никак не намекает на кодировку. Проект собирается на
+# Windows, а исполняется на обеих системах — полагаться на настройки клиента
+# нельзя.
+
+* text=auto
+
+*.sh   text eol=lf
+*.go   text eol=lf
+*.md   text eol=lf
+*.html text eol=lf
+*.mod  text eol=lf
+*.sum  text eol=lf
+
+# PowerShell остаётся с CRLF — родной формат для Windows. BOM в этих файлах
+# хранится как обычные байты содержимого: без него PS 5.1 читает кириллицу
+# как ANSI и падает на разборе кавычек.
+*.ps1 text eol=crlf
+
+*.png binary
+*.ico binary

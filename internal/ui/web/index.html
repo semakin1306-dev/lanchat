@@ -1,0 +1,660 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LanChat</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%23de1b00' d='M2 6a4 4 0 014-4h20a4 4 0 014 4v10a4 4 0 01-4 4H18l-8 8v-8H6a4 4 0 01-4-4z'/%3E%3Cg fill='%23fff'%3E%3Ccircle cx='10' cy='11' r='2'/%3E%3Ccircle cx='16' cy='11' r='2'/%3E%3Ccircle cx='22' cy='11' r='2'/%3E%3C/g%3E%3C/svg%3E">
+<style>
+  :root {
+    --bg: #f6f7f9;
+    --panel: #ffffff;
+    --panel-2: #eef0f4;
+    --text: #16181d;
+    --muted: #6b7280;
+    --line: #e2e5ea;
+    --accent: #d71900;
+    --accent-soft: #ffe9e6;
+    --mine: #d71900;
+    --mine-text: #ffffff;
+    --ok: #16a34a;
+    --shadow: 0 1px 2px rgba(0,0,0,.06), 0 8px 24px rgba(0,0,0,.06);
+    --radius: 14px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1115;
+      --panel: #171a20;
+      --panel-2: #1f232b;
+      --text: #e8eaed;
+      --muted: #9aa3af;
+      --line: #272c35;
+      --accent: #ff3b2f;
+      --accent-soft: #35201e;
+      --mine: #c8351f;
+      --mine-text: #ffffff;
+      --ok: #34d399;
+      --shadow: 0 1px 2px rgba(0,0,0,.4), 0 8px 24px rgba(0,0,0,.35);
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.5 -apple-system, "Segoe UI", Roboto, "Inter", system-ui, sans-serif;
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+
+  header {
+    display: flex; align-items: center; gap: 10px;
+    padding: 10px 14px; background: var(--panel);
+    border-bottom: 1px solid var(--line); flex: 0 0 auto;
+  }
+  .brand { font-weight: 650; letter-spacing: -.01em; }
+  .status { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12.5px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #9aa3af; flex: 0 0 auto; }
+  .dot.on { background: var(--ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 20%, transparent); }
+  .spacer { flex: 1; }
+
+  button, .btn {
+    font: inherit; color: var(--text); background: var(--panel-2);
+    border: 1px solid var(--line); border-radius: 9px;
+    padding: 6px 11px; cursor: pointer; transition: .12s;
+  }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.primary:hover { filter: brightness(1.08); }
+  button.ghost { background: transparent; }
+  button.icon { padding: 6px 9px; }
+
+  main {
+    flex: 1; overflow-y: auto; padding: 14px;
+    /* scroll-behavior: smooth здесь был багом: цель анимации считается один
+       раз, а высота ленты после вставки сообщения ещё растёт — прокрутка не
+       доезжала до низа. overflow-anchor: none гасит браузерную «привязку
+       прокрутки», которая сдвигала позицию при подгрузке картинки. */
+    overflow-anchor: none;
+  }
+  .empty { color: var(--muted); text-align: center; margin-top: 18vh; padding: 0 24px; }
+  .empty h2 { font-size: 16px; margin: 0 0 8px; color: var(--text); }
+  .empty code { background: var(--panel-2); padding: 1px 6px; border-radius: 5px; }
+
+  .row { display: flex; margin-bottom: 10px; }
+  .row.mine { justify-content: flex-end; }
+  .bubble {
+    max-width: min(78%, 560px); background: var(--panel); border: 1px solid var(--line);
+    border-radius: var(--radius); padding: 8px 11px; box-shadow: var(--shadow);
+    position: relative; cursor: pointer; transition: .12s;
+  }
+  .bubble:hover { border-color: var(--accent); }
+  .row.mine .bubble { background: var(--mine); border-color: transparent; color: var(--mine-text); }
+  .meta { font-size: 11px; opacity: .65; display: flex; gap: 6px; align-items: center; margin-bottom: 3px; }
+  .body { white-space: pre-wrap; word-break: break-word; font-family: inherit; }
+  .body.mono { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 12.5px; }
+  .tag {
+    font-size: 10px; text-transform: uppercase; letter-spacing: .04em;
+    border: 1px solid currentColor; border-radius: 4px; padding: 0 4px; opacity: .7;
+  }
+  .hint { font-size: 11px; opacity: .55; margin-top: 4px; }
+
+  .file { display: flex; align-items: center; gap: 10px; }
+  .file .ic { font-size: 22px; line-height: 1; }
+  .file .nm { font-weight: 550; word-break: break-all; }
+  .file .sz { font-size: 11.5px; opacity: .65; }
+  .bar {
+    height: 4px; border-radius: 2px; margin-top: 6px; overflow: hidden;
+    background: color-mix(in srgb, currentColor 18%, transparent);
+  }
+  .bar i { display: block; height: 100%; background: currentColor; transition: width .3s; }
+
+  .shot {
+    display: block; max-width: 100%; max-height: 320px; width: auto;
+    border-radius: 9px; margin-top: 6px; border: 1px solid var(--line);
+    background: var(--panel-2);
+  }
+
+  footer { flex: 0 0 auto; background: var(--panel); border-top: 1px solid var(--line); padding: 10px 12px; }
+  .compose { display: flex; gap: 8px; align-items: flex-end; }
+  textarea {
+    flex: 1; resize: none; font: inherit; color: var(--text);
+    background: var(--panel-2); border: 1px solid var(--line);
+    border-radius: 11px; padding: 9px 11px; max-height: 140px; min-height: 40px;
+  }
+  textarea:focus { outline: none; border-color: var(--accent); }
+  .tools { display: flex; gap: 6px; align-items: center; margin-top: 8px; font-size: 12px; color: var(--muted); }
+
+  .warn {
+    background: var(--accent-soft); border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+    color: var(--text); border-radius: 10px; padding: 7px 10px; margin-bottom: 9px; font-size: 12.5px;
+  }
+
+  dialog {
+    border: 1px solid var(--line); border-radius: 16px; background: var(--panel); color: var(--text);
+    box-shadow: var(--shadow); padding: 0; width: min(440px, 92vw);
+  }
+  dialog::backdrop { background: rgba(0,0,0,.45); }
+  .dlg-head { padding: 14px 16px 0; font-weight: 650; }
+  .dlg-body { padding: 12px 16px; display: grid; gap: 12px; }
+  .dlg-foot { padding: 10px 16px 14px; display: flex; gap: 8px; justify-content: flex-end; }
+  label.field { display: grid; gap: 4px; font-size: 12.5px; color: var(--muted); }
+  label.field input[type=text] {
+    font: inherit; color: var(--text); background: var(--panel-2);
+    border: 1px solid var(--line); border-radius: 9px; padding: 7px 9px;
+  }
+  label.field input:focus { outline: none; border-color: var(--accent); }
+  .check { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; }
+  .check input { margin-top: 3px; }
+  .check small { display: block; color: var(--muted); font-size: 11.5px; }
+  .secret-row { display: flex; gap: 6px; }
+  .secret-row input { flex: 1; font-family: ui-monospace, Consolas, monospace; }
+
+  #drop {
+    position: fixed; inset: 0; display: none; place-items: center;
+    background: color-mix(in srgb, var(--accent) 12%, rgba(0,0,0,.5));
+    backdrop-filter: blur(2px); z-index: 40; font-size: 17px; font-weight: 600; color: #fff;
+  }
+  #drop.on { display: grid; }
+  #drop div { border: 2px dashed rgba(255,255,255,.8); border-radius: 18px; padding: 28px 40px; }
+
+  #toast {
+    position: fixed; left: 50%; bottom: 84px; transform: translateX(-50%) translateY(10px);
+    background: #111418; color: #fff; padding: 8px 14px; border-radius: 10px;
+    font-size: 13px; opacity: 0; pointer-events: none; transition: .18s; z-index: 50;
+    box-shadow: var(--shadow); max-width: 86vw; text-align: center;
+  }
+  #toast.on { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  #progress { height: 3px; background: var(--accent); width: 0; transition: width .2s; }
+</style>
+</head>
+<body>
+
+<header>
+  <span class="brand">LanChat</span>
+  <span class="status"><span class="dot" id="dot"></span><span id="peersText">поиск…</span></span>
+  <span class="spacer"></span>
+  <button class="ghost icon" id="btnClip" title="Отправить содержимое буфера прямо сейчас">📋 Буфер</button>
+  <button class="ghost icon" id="btnSettings" title="Настройки">⚙️</button>
+</header>
+<div id="progress"></div>
+
+<main id="list"></main>
+
+<footer>
+  <div id="alone" class="warn" style="display:none">
+    Второй компьютер не виден. Проверьте, что там запущен LanChat с <b>тем же кодом сети</b>,
+    и что оба в одной Wi-Fi/LAN сети.
+  </div>
+  <div class="compose">
+    <textarea id="input" rows="1" placeholder="Сообщение… (Enter — отправить, Shift+Enter — новая строка)"></textarea>
+    <button class="primary" id="btnSend">Отправить</button>
+  </div>
+  <div class="tools">
+    <span id="syncState"></span>
+    <span class="spacer"></span>
+    <span>Файлы — перетащите в окно</span>
+  </div>
+</footer>
+
+<div id="drop"><div>Отпустите — отправлю файл</div></div>
+<div id="toast"></div>
+
+<dialog id="settings">
+  <div class="dlg-head">Настройки</div>
+  <div class="dlg-body">
+    <label class="field">Имя этого компьютера
+      <input type="text" id="fName" autocomplete="off">
+    </label>
+
+    <label class="field">Код сети — должен совпадать на обоих компьютерах
+      <span class="secret-row">
+        <input type="text" id="fSecret" autocomplete="off" spellcheck="false">
+        <button type="button" id="btnCopySecret" title="Скопировать код">Копировать</button>
+      </span>
+    </label>
+
+    <label class="field">Папка для принятых файлов
+      <input type="text" id="fDir" autocomplete="off" spellcheck="false">
+    </label>
+
+    <label class="check">
+      <input type="checkbox" id="fAuto">
+      <span>Автосинхронизация буфера
+        <small>Скопировал здесь — оказалось в буфере там. Сообщения, набранные руками в чате, буфер не трогают.</small>
+      </span>
+    </label>
+
+    <label class="check">
+      <input type="checkbox" id="fBeep">
+      <span>Звук на входящее<small>Короткий системный сигнал. Только Windows.</small></span>
+    </label>
+
+    <label class="check">
+      <input type="checkbox" id="fAutostart">
+      <span>Запускать при входе в систему<small>Windows — автозагрузка, Linux — ~/.config/autostart.</small></span>
+    </label>
+  </div>
+  <div class="dlg-foot">
+    <button id="btnQuit" class="ghost" title="Остановить узел на этом компьютере">Выход</button>
+    <span class="spacer"></span>
+    <button id="btnOpenDir" class="ghost">Папка файлов</button>
+    <button id="btnClear" class="ghost">Очистить</button>
+    <button class="primary" id="btnSave">Сохранить</button>
+  </div>
+</dialog>
+
+<script>
+"use strict";
+
+const $ = (id) => document.getElementById(id);
+const list = $("list");
+let state = null;
+let peers = [];
+// seen: id сообщения → уже отрисовано. Map, а не Set, потому что сообщение
+// может прийти повторно как обновление (файл: «принимается» → «принят»).
+let seen = new Map();
+let atBottom = true;
+// stopped=true — узел остановлен из этого окна; переподключаться не нужно.
+let stopped = false;
+
+// stickToBottom прокручивает ленту в самый низ ПОСЛЕ того, как браузер
+// пересчитал раскладку. Двойной requestAnimationFrame здесь не суеверие:
+// сразу после appendChild свойство scrollHeight ещё не учитывает высоту
+// вставленного узла, и прокрутка останавливалась чуть выше конца.
+function stickToBottom() {
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      list.scrollTop = list.scrollHeight;
+      atBottom = true;
+    });
+  });
+}
+
+// ---------- утилиты ----------
+
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function fmtSize(n) {
+  if (!n) return "";
+  const u = ["Б", "КБ", "МБ", "ГБ"];
+  let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return (i === 0 ? n : n.toFixed(1)) + " " + u[i];
+}
+
+function fmtTime(ms) {
+  const d = new Date(ms);
+  const today = new Date();
+  const hhmm = d.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+  if (d.toDateString() === today.toDateString()) return hhmm;
+  return d.toLocaleDateString("ru-RU", { day: "2-digit", month: "2-digit" }) + " " + hhmm;
+}
+
+let toastTimer = null;
+function toast(text, ms = 2200) {
+  const el = $("toast");
+  el.textContent = text;
+  el.classList.add("on");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("on"), ms);
+}
+
+async function api(path, body) {
+  const opts = body === undefined
+    ? {}
+    : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+  const r = await fetch(path, opts);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || ("ошибка " + r.status));
+  return data;
+}
+
+function isImageName(name) {
+  return /\.(png|jpe?g|gif|webp|bmp|avif)$/i.test(String(name || ""));
+}
+
+// Похоже ли на то, что удобнее читать моноширинным: команда, путь, URL, JSON.
+function looksTechnical(t) {
+  if (t.length > 400) return false;
+  return /^(https?:\/\/|[a-z]:\\|\/[\w.]|\{|\[|\$ |sudo |ssh |git |pnpm |npm |docker |curl )/i.test(t.trim())
+      || /\n/.test(t) === false && /[\/\\]{1}.*[\/\\]/.test(t);
+}
+
+// ---------- рендер ----------
+
+// bulk=true — идёт разовая отрисовка всей истории: прокручивать после
+// каждого из 300 сообщений незачем, низ доводится один раз в конце.
+function renderMsg(m, bulk) {
+  // Существующий пузырь ПЕРЕРИСОВЫВАЕМ, а не пропускаем: файл сначала
+  // приходит как «принимается», потом становится принятым.
+  const existing = seen.get(m.id);
+  seen.set(m.id, true);
+
+  const row = document.createElement("div");
+  row.className = "row" + (m.mine ? " mine" : "");
+
+  const b = document.createElement("div");
+  b.className = "bubble";
+  b.dataset.id = m.id;
+
+  const who = m.mine ? "вы" : m.from;
+  const tag = m.auto ? '<span class="tag">буфер</span>' : "";
+  let inner = `<div class="meta"><b>${esc(who)}</b><span>${fmtTime(m.ts)}</span>${tag}</div>`;
+
+  if (m.kind === "file") {
+    const pic = isImageName(m.file_name);
+    let note;
+    if (m.failed)       note = " · обрыв при приёме";
+    else if (m.pending) note = " · принимается…";
+    else if (m.path)    note = " · принят";
+    else                note = " · отправлен";
+
+    inner += `<div class="file">
+        <span class="ic">${m.failed ? "⚠️" : m.pending ? "⏳" : pic ? "🖼️" : "📎"}</span>
+        <span><span class="nm">${esc(m.file_name || "файл")}</span>
+        <span class="sz">${fmtSize(m.file_size)}${note}</span></span>
+      </div>`;
+
+    if (m.pending) {
+      const pct = m.file_size ? Math.min(100, Math.round((m.received || 0) / m.file_size * 100)) : 0;
+      inner += `<div class="bar"><i style="width:${pct}%"></i></div>
+                <div class="hint">${fmtSize(m.received || 0)} из ${fmtSize(m.file_size)} · ${pct}%</div>`;
+    }
+    // Превью только у принятого файла: у отправителя копии на диске нет,
+    // временный файл удаляется сразу после раздачи.
+    // Без loading="lazy": отложенная картинка подгружается уже после
+    // прокрутки, её высота меняется с нуля на настоящую и утаскивает ленту.
+    // Файлы локальные, экономить тут нечего.
+    if (pic && m.path && !m.pending && !m.failed) {
+      inner += `<img class="shot" alt="${esc(m.file_name)}"
+                     src="/api/file?id=${encodeURIComponent(m.id)}">`;
+    }
+    if (!m.pending) {
+      inner += `<div class="hint">${
+        m.failed ? "Файл не дошёл целиком — попросите отправить снова"
+                 : m.path ? "Клик — открыть папку" : "Файл ушёл соседям"}</div>`;
+    }
+    b.dataset.action = (m.path && !m.pending && !m.failed) ? "reveal" : "";
+  } else {
+    const cls = looksTechnical(m.text || "") ? "body mono" : "body";
+    inner += `<div class="${cls}">${esc(m.text || "")}</div>`;
+    inner += `<div class="hint">Клик — в буфер обмена</div>`;
+    b.dataset.action = "copy";
+  }
+
+  b.innerHTML = inner;
+  row.appendChild(b);
+
+  if (existing) {
+    // Обновление существующего сообщения: подменяем строку на месте, чтобы
+    // индикатор приёма не плодил дубли и лента не прыгала.
+    const old = list.querySelector(`.bubble[data-id="${CSS.escape(m.id)}"]`);
+    if (old && old.parentElement) {
+      old.parentElement.replaceWith(row);
+    } else {
+      list.appendChild(row);
+    }
+  } else {
+    list.appendChild(row);
+  }
+
+  // Картинка меняет высоту пузыря, когда догрузится, — доводим прокрутку
+  // ещё раз, иначе последнее сообщение уезжает под низ окна.
+  const img = b.querySelector("img.shot");
+  if (img) {
+    const again = () => { if (atBottom) stickToBottom(); };
+    img.addEventListener("load", again);
+    img.addEventListener("error", again);
+  }
+
+  if (!bulk && atBottom) stickToBottom();
+}
+
+function renderEmpty() {
+  if (list.children.length) return;
+  list.innerHTML = `<div class="empty">
+    <h2>Пока пусто</h2>
+    Скопируйте что-нибудь на этом компьютере — при включённой автосинхронизации
+    текст сам окажется в буфере второго.<br><br>
+    Файлы — просто перетащите в это окно.
+  </div>`;
+}
+
+function renderPeers() {
+  const online = peers.filter((p) => p.online);
+  $("dot").className = "dot" + (online.length ? " on" : "");
+  $("peersText").textContent = online.length
+    ? online.map((p) => p.name).join(", ")
+    : "никого не видно";
+  // Появление и исчезновение плашки меняет высоту подвала, а с ней и
+  // видимую часть ленты — без доводки последнее сообщение уползает.
+  const wasVisible = $("alone").style.display === "block";
+  const nowVisible = online.length === 0;
+  $("alone").style.display = nowVisible ? "block" : "none";
+  if (wasVisible !== nowVisible && atBottom) stickToBottom();
+}
+
+function renderState() {
+  if (!state) return;
+  $("syncState").innerHTML = state.auto_sync
+    ? '<b style="color:var(--ok)">Автосинк буфера включён</b>'
+    : 'Автосинк выключен — <a href="#" id="lnkOn" style="color:var(--accent)">включить</a>';
+  const lnk = $("lnkOn");
+  if (lnk) lnk.onclick = (e) => { e.preventDefault(); saveSettings({ auto_sync: true }); };
+}
+
+// ---------- поток событий ----------
+
+function connect() {
+  const es = new EventSource("/api/events");
+  es.onmessage = (ev) => {
+    let e;
+    try { e = JSON.parse(ev.data); } catch { return; }
+    if (e.type === "msg" && e.msg) {
+      if (list.querySelector(".empty")) list.innerHTML = "";
+      renderMsg(e.msg);
+      if (!e.msg.mine && e.msg.kind === "text" && e.msg.auto && state && state.auto_sync) {
+        toast("Буфер обновлён с «" + e.msg.from + "»");
+      } else if (!e.msg.mine && e.msg.kind === "file") {
+        toast("Принят файл: " + e.msg.file_name);
+      }
+    } else if (e.type === "peers") {
+      peers = e.peers || [];
+      renderPeers();
+    } else if (e.type === "state") {
+      if (e.state) { state = e.state; renderState(); }
+      else loadAll();
+    }
+  };
+  es.onerror = () => { es.close(); if (!stopped) setTimeout(connect, 1500); };
+}
+
+async function loadAll() {
+  const data = await api("/api/state");
+  state = data.state;
+  peers = state.peers || [];
+  seen = new Map();
+  list.innerHTML = "";
+  (data.history || []).forEach((m) => renderMsg(m, true));
+  renderEmpty();
+  renderPeers();
+  renderState();
+  $("fAutostart").checked = !!data.autostart;
+  stickToBottom();
+}
+
+// ---------- действия ----------
+
+list.addEventListener("click", async (e) => {
+  const b = e.target.closest(".bubble");
+  if (!b) return;
+  try {
+    if (b.dataset.action === "copy") {
+      await api("/api/copy", { id: b.dataset.id });
+      toast("Скопировано в буфер обмена");
+    } else if (b.dataset.action === "reveal") {
+      await api("/api/reveal", { id: b.dataset.id });
+    }
+  } catch (err) { toast(err.message); }
+});
+
+const input = $("input");
+input.addEventListener("input", () => {
+  input.style.height = "auto";
+  input.style.height = Math.min(input.scrollHeight, 140) + "px";
+});
+input.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
+});
+
+async function send() {
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = "";
+  input.style.height = "auto";
+  try {
+    const r = await api("/api/send", { text });
+    if (!r.delivered) toast("Отправлено, но никто не принял — второй компьютер офлайн");
+  } catch (err) { toast(err.message); }
+}
+
+$("btnSend").onclick = send;
+
+$("btnClip").onclick = async () => {
+  try {
+    const r = await api("/api/send-clip", {});
+    toast(r.delivered ? "Буфер отправлен" : "Буфер отправлен, но соседей нет онлайн");
+  } catch (err) { toast(err.message); }
+};
+
+list.addEventListener("scroll", () => {
+  // Порог с запасом: инерция тачпада и дробные пиксели масштабирования
+  // не должны выглядеть как «пользователь ушёл читать историю».
+  atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
+});
+
+// ---------- файлы ----------
+
+let dragDepth = 0;
+window.addEventListener("dragenter", (e) => {
+  e.preventDefault();
+  dragDepth++;
+  $("drop").classList.add("on");
+});
+window.addEventListener("dragover", (e) => e.preventDefault());
+window.addEventListener("dragleave", () => {
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (!dragDepth) $("drop").classList.remove("on");
+});
+window.addEventListener("drop", (e) => {
+  e.preventDefault();
+  dragDepth = 0;
+  $("drop").classList.remove("on");
+  const files = [...(e.dataTransfer?.files || [])];
+  if (files.length) uploadFiles(files);
+});
+
+function uploadFiles(files) {
+  const fd = new FormData();
+  files.forEach((f) => fd.append("file", f, f.name));
+
+  // XHR, а не fetch: нужен прогресс — гигабайтный файл по Wi-Fi едет заметно.
+  const xhr = new XMLHttpRequest();
+  xhr.open("POST", "/api/send-file");
+  xhr.upload.onprogress = (ev) => {
+    if (!ev.lengthComputable) return;
+    $("progress").style.width = Math.round((ev.loaded / ev.total) * 100) + "%";
+  };
+  xhr.onload = () => {
+    $("progress").style.width = "0";
+    let r = {};
+    try { r = JSON.parse(xhr.responseText); } catch {}
+    if (xhr.status !== 200) { toast(r.error || "не удалось отправить файл"); return; }
+    toast(r.delivered ? "Файл доставлен" : "Файл отправлен, но соседей нет онлайн");
+  };
+  xhr.onerror = () => { $("progress").style.width = "0"; toast("обрыв связи при отправке"); };
+  xhr.send(fd);
+  toast("Отправляю " + files.length + " файл(ов)…");
+}
+
+// ---------- настройки ----------
+
+const dlg = $("settings");
+$("btnSettings").onclick = () => {
+  $("fName").value = state.name || "";
+  $("fSecret").value = state.secret || "";
+  $("fDir").value = state.download_dir || "";
+  $("fAuto").checked = !!state.auto_sync;
+  $("fBeep").checked = !!state.beep;
+  api("/api/autostart").then((r) => { $("fAutostart").checked = !!r.on; });
+  dlg.showModal();
+};
+
+$("btnCopySecret").onclick = async () => {
+  const v = $("fSecret").value;
+  try { await navigator.clipboard.writeText(v); toast("Код сети в буфере — вставьте на втором компьютере"); }
+  catch { $("fSecret").select(); document.execCommand("copy"); toast("Код скопирован"); }
+};
+
+async function saveSettings(patch) {
+  const body = Object.assign({
+    name: state.name, secret: state.secret, download_dir: state.download_dir,
+    auto_sync: state.auto_sync, beep: state.beep,
+  }, patch || {});
+  const r = await api("/api/settings", body);
+  state = r.state;
+  renderState();
+}
+
+$("btnSave").onclick = async () => {
+  try {
+    await saveSettings({
+      name: $("fName").value,
+      secret: $("fSecret").value,
+      download_dir: $("fDir").value,
+      auto_sync: $("fAuto").checked,
+      beep: $("fBeep").checked,
+    });
+    await api("/api/autostart", { on: $("fAutostart").checked });
+    dlg.close();
+    toast("Сохранено");
+  } catch (err) { toast(err.message); }
+};
+
+$("btnClear").onclick = async () => {
+  await api("/api/clear", {});
+  seen = new Map();
+  list.innerHTML = "";
+  renderEmpty();
+  toast("История очищена");
+};
+
+$("btnOpenDir").onclick = () => api("/api/open-downloads", {});
+
+$("btnQuit").onclick = async () => {
+  if (!confirm("Остановить LanChat на этом компьютере?\n\n" +
+               "Обмен буфером и файлами прекратится до следующего запуска.")) return;
+  try {
+    await api("/api/quit", {});
+    dlg.close();
+    // Узел выключается — поток событий оборвётся, и переподключаться
+    // бессмысленно. Показываем это прямо, чтобы окно не выглядело «зависшим».
+    stopped = true;
+    document.body.innerHTML =
+      '<div class="empty" style="margin-top:22vh"><h2>LanChat остановлен</h2>' +
+      "Окно можно закрыть. Запустить снова — ярлыком на рабочем столе" +
+      " (Windows) или командой <code>lanchat</code> (Ubuntu).</div>";
+  } catch (err) { toast(err.message); }
+};
+
+// ---------- старт ----------
+
+loadAll().then(connect).catch((e) => {
+  list.innerHTML = '<div class="empty"><h2>Узел не отвечает</h2>' + esc(e.message) + "</div>";
+});
+</script>
+</body>
+</html>
