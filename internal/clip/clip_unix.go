@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,6 +43,29 @@ var (
 
 func detect() backend {
 	detectOnce.Do(func() {
+		if runtime.GOOS == "darwin" {
+			// macOS: pbcopy/pbpaste есть в системе всегда, ставить нечего.
+			//
+			// typesCmd и readTypeF намеренно nil. Перечисление типов на
+			// macOS делается только через osascript, а вытащить оттуда
+			// сырые байты картинки можно лишь через временный файл и
+			// многострочный AppleScript. Проверить это на живом Mac
+			// возможности нет, а непроверенный разбор двоичных данных на
+			// этом проекте уже один раз кончился иероглифами и петлёй.
+			// Поэтому на macOS синхронизируется ТЕКСТ; картинки и любые
+			// файлы отправляются перетаскиванием в окно чата.
+			//
+			// Отсутствие typesCmd безопасно: pbpaste отдаёт текстовое
+			// представление буфера, а для картинки — пустоту, не байты.
+			active = backend{
+				name:      "pbcopy/pbpaste",
+				readCmd:   []string{"pbpaste"},
+				writeCmd:  []string{"pbcopy"},
+				available: true,
+			}
+			return
+		}
+
 		wayland := os.Getenv("WAYLAND_DISPLAY") != ""
 
 		wl := backend{name: "wl-clipboard",
@@ -93,6 +117,10 @@ func Describe() string {
 	b := detect()
 	if !b.available {
 		return "буфер обмена: утилита не найдена — синхронизация буфера не работает"
+	}
+	if runtime.GOOS == "darwin" {
+		return fmt.Sprintf("буфер обмена: %s (macOS), опрос каждые %s, только текст — "+
+			"картинки отправляйте перетаскиванием в окно", b.name, minPollInterval)
 	}
 	session := "X11"
 	if os.Getenv("WAYLAND_DISPLAY") != "" {

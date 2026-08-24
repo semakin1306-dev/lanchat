@@ -37,7 +37,10 @@ import (
 // 1.3.0 — принимаемый файл виден СРАЗУ, с прогрессом: десять мегабайт идут
 //         около минуты, и до этого получатель считал, что файл не пришёл.
 //         Щелчок по ярлыку больше не открывает второе окно чата.
-var version = "1.3.0"
+// 1.4.0 — сборки под macOS (arm64 + amd64) и Linux arm64. На macOS буфер
+//         читается через pbpaste/pbcopy, синхронизируется только текст;
+//         автозапуск — LaunchAgent. Живьём на Mac не проверялось.
+var version = "1.4.0"
 
 func main() {
 	var (
@@ -45,7 +48,7 @@ func main() {
 		openOnly    = flag.Bool("open", false, "открыть окно уже запущенного узла и выйти")
 		showVersion = flag.Bool("version", false, "показать версию и выйти")
 		showCode    = flag.Bool("code", false, "напечатать код сети и выйти")
-		install     = flag.Bool("install", false, "Linux: поставить systemd-юнит и ярлык в меню")
+		install     = flag.Bool("install", false, "Linux/macOS: поставить автозапуск и ярлык")
 	)
 	flag.Parse()
 

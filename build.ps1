@@ -32,10 +32,21 @@ $env:GOOS = "windows"; $env:GOARCH = "amd64"; $env:CGO_ENABLED = "0"
 go build -trimpath -ldflags "-s -w -H=windowsgui" -o dist\lanchat.exe .\cmd\lanchat
 if ($LASTEXITCODE -ne 0) { throw "сборка Windows не удалась" }
 
-Write-Host "сборка Linux (amd64)..." -ForegroundColor Cyan
-$env:GOOS = "linux"; $env:GOARCH = "amd64"; $env:CGO_ENABLED = "0"
-go build -trimpath -ldflags "-s -w" -o dist\lanchat-linux-amd64 .\cmd\lanchat
-if ($LASTEXITCODE -ne 0) { throw "сборка Linux не удалась" }
+# Linux и macOS собираются здесь же: cgo не нужен ни одной цели.
+# Универсальный бинарник для Mac (lipo) сделать нельзя — для этого нужен
+# инструментарий macOS, поэтому две архитектуры отдельными файлами.
+$targets = @(
+    @{ os = "linux";  arch = "amd64"; out = "lanchat-linux-amd64"  },
+    @{ os = "linux";  arch = "arm64"; out = "lanchat-linux-arm64"  },
+    @{ os = "darwin"; arch = "arm64"; out = "lanchat-macos-arm64"  },
+    @{ os = "darwin"; arch = "amd64"; out = "lanchat-macos-amd64"  }
+)
+foreach ($t in $targets) {
+    Write-Host "сборка $($t.os)/$($t.arch)..." -ForegroundColor Cyan
+    $env:GOOS = $t.os; $env:GOARCH = $t.arch; $env:CGO_ENABLED = "0"
+    go build -trimpath -ldflags "-s -w" -o "dist\$($t.out)" .\cmd\lanchat
+    if ($LASTEXITCODE -ne 0) { throw "сборка $($t.os)/$($t.arch) не удалась" }
+}
 
 Remove-Item Env:GOOS, Env:GOARCH, Env:CGO_ENABLED
 
@@ -45,8 +56,11 @@ Get-ChildItem dist | ForEach-Object {
 
 Write-Host ""
 Write-Host "Готово." -ForegroundColor Green
-Write-Host "  Windows: dist\lanchat.exe — запустить двойным кликом"
-Write-Host "  Ubuntu:  scp dist\lanchat-linux-amd64 user@ноут:~/lanchat ; chmod +x ~/lanchat"
+Write-Host "  Windows: .\install-windows.ps1"
+Write-Host "  Ubuntu:  bash install-linux.sh   (нужен lanchat-linux-amd64 или -arm64)"
+Write-Host "  macOS:   bash install-macos.sh   (нужен lanchat-macos-arm64 или -amd64)"
+Write-Host ""
+Write-Host "  macOS-сборки НЕ проверялись на живом Mac." -ForegroundColor Yellow
 
 if ($Run) {
     Write-Host "запускаю..." -ForegroundColor Cyan
