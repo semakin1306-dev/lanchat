@@ -10,9 +10,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"unsafe"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
@@ -27,6 +29,24 @@ func Tell(title, text string) {
 		return
 	}
 	messageBox(title, text)
+}
+
+// RedirectPanics направляет аварийный вывод среды выполнения в файл журнала.
+//
+// Без этого падения НЕВИДИМЫ полностью. Сборка идёт с -H=windowsgui, у
+// процесса нет консоли, а стек паники Go пишет не через пакет log, а прямо
+// в системный дескриптор ошибок — то есть в никуда. Узел просто исчезает,
+// в журнале последняя обычная строка, и восстановить причину нечем.
+// Именно так это и выглядело 2026-08-26.
+//
+// os.Stderr здесь мало: среда выполнения берёт дескриптор у системы, а не
+// переменную Go, поэтому подменяется именно он.
+func RedirectPanics(f *os.File) error {
+	if f == nil {
+		return nil
+	}
+	os.Stderr = f
+	return windows.SetStdHandle(windows.STD_ERROR_HANDLE, windows.Handle(f.Fd()))
 }
 
 var consoleAttached bool
@@ -74,6 +94,18 @@ const runValue = "LanChat"
 // адресной строки и вкладок — оно выглядит как отдельная программа,
 // а не как «ещё одна вкладка, которую я закрою и не замечу».
 func OpenChat(url string) error {
+	// Сначала — нативное окно, если оно установлено. Оно стоит впятеро
+	// меньше памяти, чем окно браузера: замерено 436 МБ у Chrome против
+	// ~90 МБ у клиента WPF. Браузер остаётся запасным путём.
+	if exe := nativeClientPath(); exe != "" {
+		cmd := exec.Command(exe)
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+		if err := cmd.Start(); err == nil {
+			go cmd.Wait()
+			return nil
+		}
+	}
+
 	for _, exe := range chromiumPaths() {
 		if _, err := os.Stat(exe); err == nil {
 			cmd := exec.Command(exe, "--app="+url, "--window-size=520,760")
@@ -87,6 +119,39 @@ func OpenChat(url string) error {
 	cmd := exec.Command("rundll32", "url.dll,FileProtocolHandler", url)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	return cmd.Start()
+}
+
+// nativeClientPath ищет нативное окно чата.
+//
+// ⚠️ Рядом с ядром искать нельзя: ядро зовётся lanchat.exe, клиент —
+// LanChat.exe, а Windows не различает регистр. Это один и тот же путь, и
+// попытка положить их в одну папку затирает один файл другим. Клиент
+// живёт этажом выше — ядро лежит в его подпапке core\.
+func nativeClientPath() string {
+	const clientName = "LanChat.exe"
+
+	var candidates []string
+	if self, err := os.Executable(); err == nil {
+		// core\lanchat.exe → ..\LanChat.exe
+		candidates = append(candidates, filepath.Join(filepath.Dir(filepath.Dir(self)), clientName))
+	}
+	if local := os.Getenv("LocalAppData"); local != "" {
+		candidates = append(candidates, filepath.Join(local, "LanChat", clientName))
+	}
+
+	self, _ := os.Executable()
+	for _, p := range candidates {
+		if st, err := os.Stat(p); err != nil || st.IsDir() {
+			continue
+		}
+		// Страховка от того же совпадения имён: запустить самих себя
+		// значит получить второе ядро вместо окна.
+		if self != "" && strings.EqualFold(p, self) {
+			continue
+		}
+		return p
+	}
+	return ""
 }
 
 func chromiumPaths() []string {

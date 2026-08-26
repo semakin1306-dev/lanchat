@@ -50,6 +50,23 @@ foreach ($t in $targets) {
 
 Remove-Item Env:GOOS, Env:GOARCH, Env:CGO_ENABLED
 
+# Нативное окно для Windows. Собирается, если найден SDK .NET; без него
+# ядро просто откроет окно в браузере — запасной путь никуда не делся.
+$dotnet = @(
+    "$env:LOCALAPPDATA\Microsoft\dotnet\dotnet.exe",
+    "$env:ProgramFiles\dotnet\dotnet.exe"
+) | Where-Object { Test-Path $_ } | Select-Object -First 1
+
+if ($dotnet -and (& $dotnet --list-sdks 2>$null)) {
+    Write-Host "сборка нативного окна (WPF)..." -ForegroundColor Cyan
+    & $dotnet publish .\clients\windows\LanChat.Desktop -c Release --nologo -o dist\client | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "сборка клиента не удалась" }
+    New-Item -ItemType Directory -Force dist\client\core | Out-Null
+    Copy-Item dist\lanchat.exe dist\client\core\lanchat.exe -Force
+} else {
+    Write-Host "SDK .NET не найден — нативное окно не собрано" -ForegroundColor Yellow
+}
+
 Get-ChildItem dist | ForEach-Object {
     "{0,-26} {1,8:N0} КБ" -f $_.Name, ($_.Length / 1KB)
 }

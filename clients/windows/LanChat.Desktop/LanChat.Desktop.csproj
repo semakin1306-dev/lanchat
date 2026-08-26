@@ -1,0 +1,61 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <!-- net8.0 — долгосрочная поддержка и самый распространённый рантайм.
+         Замерено: рантайм ВНУТРИ приложения стоит 68 МБ ещё до единой
+         нашей строки (пустое окно: 82 МБ самодостаточным против 14 МБ на
+         общем). Ради этого принимаем предусловие — .NET Desktop Runtime
+         должен быть установлен. -->
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+
+    <!-- WinForms НЕ подключаем. Раньше она была здесь ради одного
+         NotifyIcon — и тянула в процесс второй UI-фреймворк целиком.
+         Значок в трее держит ядро: у него он уже есть и стоит ноль.
+         Клиент — это только окно, и живёт оно, пока открыто. -->
+    <UseWindowsForms>false</UseWindowsForms>
+
+    <AssemblyName>LanChat</AssemblyName>
+    <RootNamespace>LanChat.Desktop</RootNamespace>
+    <ApplicationIcon>Assets\lanchat.ico</ApplicationIcon>
+    <Version>1.5.0</Version>
+
+    <!-- Ни самодостаточности, ни упаковки в один файл — оба режима куплены
+         бы памятью, а вся затея с нативным клиентом начата ради неё:
+           · рантайм внутри приложения        +68 МБ
+           · PublishSingleFile со сжатием    +150 МБ (сборки разжимаются
+             в память, а не отображаются с диска)
+         Размер и красота «одного файла» столько не стоят. -->
+    <SelfContained>false</SelfContained>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <PublishSingleFile>false</PublishSingleFile>
+    <SatelliteResourceLanguages>ru;en</SatelliteResourceLanguages>
+
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+
+    <!-- InvariantGlobalization здесь ставить НЕЛЬЗЯ, хотя соблазн есть.
+         WPF с ним падает при первой же привязке данных:
+           InvalidOperationException: Cannot find non-neutral culture
+           related to 'en-us'  →  XmlLanguage.GetSpecificCulture()
+         Каждой привязке нужна конкретная культура, а инвариантный режим
+         её не даёт. Проверено 2026-08-26: приложение не доживало до
+         показа окна. -->
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Resource Include="Assets\lanchat.ico" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- UseWindowsForms подмешивает System.Windows.Forms в глобальные using,
+         и её Application, DragEventArgs, KeyEventArgs, HorizontalAlignment
+         сталкиваются с одноимёнными типами WPF. Нам из WinForms нужен один
+         NotifyIcon, поэтому неявный импорт убираем: в App.xaml.cs есть
+         явный псевдоним Forms. -->
+    <Using Remove="System.Windows.Forms" />
+  </ItemGroup>
+
+</Project>

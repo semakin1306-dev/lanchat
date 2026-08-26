@@ -10,7 +10,10 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"sync"
+	"syscall"
 
 	"lanchat/internal/app"
 	"lanchat/internal/config"
@@ -40,7 +43,10 @@ import (
 // 1.4.0 — сборки под macOS (arm64 + amd64) и Linux arm64. На macOS буфер
 //         читается через pbpaste/pbcopy, синхронизируется только текст;
 //         автозапуск — LaunchAgent. Живьём на Mac не проверялось.
-var version = "1.4.0"
+// 1.5.0 — ядро умеет работать без интерфейса (-daemon) для нативных
+//         клиентов; аварийный вывод среды выполнения уходит в журнал,
+//         раньше падения не оставляли следа вообще.
+var version = "1.5.0"
 
 func main() {
 	var (
@@ -49,6 +55,7 @@ func main() {
 		showVersion = flag.Bool("version", false, "показать версию и выйти")
 		showCode    = flag.Bool("code", false, "напечатать код сети и выйти")
 		install     = flag.Bool("install", false, "Linux/macOS: поставить автозапуск и ярлык")
+		daemon      = flag.Bool("daemon", false, "только ядро: без трея и без открытия окна (для нативного клиента)")
 	)
 	flag.Parse()
 
@@ -125,6 +132,15 @@ func main() {
 		version, cfg.NameValue(), a.PeerPort, url)
 	log.Printf("код сети: %s (должен совпадать на всех компьютерах)", cfg.SecretValue())
 
+	// Режим ядра: интерфейсом владеет нативный клиент, поэтому ни трея,
+	// ни окна здесь быть не должно — иначе у пользователя окажется два трея
+	// и два окна, спорящих за одно состояние.
+	if *daemon {
+		log.Print("режим ядра: трей и окно не поднимаются, интерфейс — за клиентом")
+		runHeadless(a)
+		return
+	}
+
 	if !*background {
 		if err := platform.OpenChat(url); err != nil {
 			log.Printf("не удалось открыть окно: %v (откройте %s вручную)", err, url)
@@ -133,6 +149,21 @@ func main() {
 
 	// Блокируется до выхода: на Windows — цикл трея, на Linux — ожидание сигнала.
 	tray.Run(a, url)
+}
+
+// runHeadless держит процесс живым до сигнала или запроса на выход.
+func runHeadless(a *app.App) {
+	done := make(chan struct{})
+	var once sync.Once
+	a.QuitFunc = func() { once.Do(func() { close(done) }) }
+
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	select {
+	case <-sig:
+	case <-done:
+	}
+	a.Stop()
 }
 
 // setupLog переводит журнал в файл: сборка под Windows идёт с -H=windowsgui
@@ -151,6 +182,12 @@ func setupLog() {
 	}
 	log.SetOutput(f)
 	log.SetFlags(log.LstdFlags)
+
+	// Стек паники пишется мимо пакета log — прямо в системный дескриптор
+	// ошибок. Без этой строки падение не оставляет вообще никакого следа.
+	if err := platform.RedirectPanics(f); err != nil {
+		log.Printf("аварийный вывод не перенаправлен: %v — падения останутся невидимыми", err)
+	}
 }
 
 // fatal обязан быть видимым: под -H=windowsgui молчаливый выход с кодом 1

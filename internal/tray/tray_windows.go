@@ -69,6 +69,14 @@ func onReady(a *app.App, chatURL string) {
 		for {
 			select {
 			case <-mOpen.ClickedCh:
+				// Окно уже открыто — второе не поднимаем. Открытое окно
+				// держит поток событий, поэтому его видно по числу
+				// подписчиков; иначе каждый щелчок давал бы ещё одну копию
+				// на сотню мегабайт.
+				if n := a.Hub.Subscribers(); n > 0 {
+					log.Printf("окно чата уже открыто (%d) — второе не открываю", n)
+					continue
+				}
 				if err := platform.OpenChat(chatURL); err != nil {
 					log.Printf("не удалось открыть окно чата: %v", err)
 				}

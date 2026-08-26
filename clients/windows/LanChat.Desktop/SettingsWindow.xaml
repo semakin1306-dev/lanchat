@@ -1,0 +1,78 @@
+<Window x:Class="LanChat.Desktop.SettingsWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Настройки" Height="520" Width="440"
+        Background="{DynamicResource BgBrush}" FontFamily="Segoe UI" FontSize="13"
+        ResizeMode="NoResize" WindowStartupLocation="CenterOwner"
+        ShowInTaskbar="False">
+
+    <Grid Margin="16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <StackPanel Grid.Row="0">
+            <StackPanel.Resources>
+                <Style TargetType="TextBlock">
+                    <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+                </Style>
+            </StackPanel.Resources>
+
+            <TextBlock Text="Имя этого компьютера" FontSize="12" Foreground="{DynamicResource MutedBrush}" />
+            <TextBox x:Name="FName" Margin="0,3,0,12" />
+
+            <TextBlock Text="Код сети — должен совпадать на всех компьютерах"
+                       FontSize="12" Foreground="{DynamicResource MutedBrush}" />
+            <DockPanel Margin="0,3,0,12">
+                <Button DockPanel.Dock="Right" x:Name="BtnCopySecret" Style="{StaticResource Flat}"
+                        Content="Копировать" Margin="6,0,0,0" Click="OnCopySecret" />
+                <TextBox x:Name="FSecret" FontFamily="Cascadia Mono, Consolas, monospace" />
+            </DockPanel>
+
+            <TextBlock Text="Папка для принятых файлов" FontSize="12" Foreground="{DynamicResource MutedBrush}" />
+            <DockPanel Margin="0,3,0,14">
+                <Button DockPanel.Dock="Right" x:Name="BtnOpenDir" Style="{StaticResource Flat}"
+                        Content="Открыть" Margin="6,0,0,0" Click="OnOpenDir" />
+                <TextBox x:Name="FDir" />
+            </DockPanel>
+
+            <CheckBox x:Name="FAuto">
+                <StackPanel>
+                    <TextBlock Text="Автосинхронизация буфера" />
+                    <TextBlock Foreground="{DynamicResource MutedBrush}" FontSize="11.5" TextWrapping="Wrap"
+                               Text="Скопировал здесь — оказалось в буфере там. Сообщения, набранные руками в чате, буфер не трогают." />
+                </StackPanel>
+            </CheckBox>
+
+            <CheckBox x:Name="FBeep" Margin="0,10,0,0">
+                <StackPanel>
+                    <TextBlock Text="Звук на входящее" />
+                    <TextBlock Foreground="{DynamicResource MutedBrush}" FontSize="11.5"
+                               Text="Короткий системный сигнал." />
+                </StackPanel>
+            </CheckBox>
+
+            <CheckBox x:Name="FAutostart" Margin="0,10,0,0">
+                <StackPanel>
+                    <TextBlock Text="Запускать при входе в Windows" />
+                    <TextBlock Foreground="{DynamicResource MutedBrush}" FontSize="11.5" TextWrapping="Wrap"
+                               Text="Запускается это приложение, оно само поднимает ядро." />
+                </StackPanel>
+            </CheckBox>
+
+            <TextBlock x:Name="Err" Foreground="{DynamicResource AccentBrush}" TextWrapping="Wrap"
+                       Margin="0,12,0,0" FontSize="12" />
+        </StackPanel>
+
+        <DockPanel Grid.Row="1" Margin="0,14,0,0">
+            <Button x:Name="BtnQuit" Style="{StaticResource Flat}" Content="Выход"
+                    ToolTip="Остановить LanChat на этом компьютере" Click="OnQuit" />
+            <Button DockPanel.Dock="Right" x:Name="BtnSave" Style="{StaticResource Primary}"
+                    Content="Сохранить" Margin="8,0,0,0" Click="OnSave" />
+            <Button DockPanel.Dock="Right" x:Name="BtnClear" Style="{StaticResource Flat}"
+                    Content="Очистить историю" Click="OnClear" HorizontalAlignment="Right" />
+            <TextBlock />
+        </DockPanel>
+    </Grid>
+</Window>
