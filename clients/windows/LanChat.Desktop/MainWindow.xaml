@@ -120,6 +120,8 @@
                             <Grid Margin="0,0,0,9" HorizontalAlignment="{Binding Align}">
                                 <Border MaxWidth="420" CornerRadius="13" Padding="10,7" Cursor="Hand"
                                         MouseLeftButtonUp="OnBubbleClick"
+                                        PreviewMouseLeftButtonDown="OnBubbleDown"
+                                        PreviewMouseMove="OnBubbleMove"
                                         DataContextChanged="OnBubbleShown" Tag="{Binding}">
                                     <Border.Style>
                                         <Style TargetType="Border">

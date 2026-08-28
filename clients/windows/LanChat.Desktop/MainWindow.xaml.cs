@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -105,10 +106,151 @@ public partial class MainWindow : Window
         catch (Exception ex) { Status(ex.Message); }
     }
 
+    // ---------- вытащить файл из чата ----------
+
+    private Point _pressAt;
+    private bool _dragged;
+
+    /// <summary>
+    /// Идёт ли перетаскивание НАШЕГО файла наружу.
+    ///
+    /// Нужно потому, что окно одновременно принимает файлы: без этого флага
+    /// собственный файл, протащенный над окном, показывал бы приглашение
+    /// «отпустите — отправлю», а брошенный обратно — уехал бы соседям
+    /// второй раз.
+    /// </summary>
+    private bool _draggingOut;
+
+    private void OnBubbleDown(object sender, MouseButtonEventArgs e)
+    {
+        _pressAt = e.GetPosition(this);
+        _dragged = false;
+    }
+
+    /// <summary>
+    /// Начинает перетаскивание в другую программу.
+    ///
+    /// Событие ПРЕДварительное (tunneling), а не всплывающее: всплывающее
+    /// MouseMove до пузыря может не дойти, если его пометит обработанным
+    /// кто-то по дороге — список, полоса прокрутки, сам TextBlock. Предварительное
+    /// приходит раньше всех и от чужой обработки не зависит.
+    ///
+    /// Порог смещения обязателен: без него любое дрожание руки во время
+    /// щелчка превращалось бы в перетаскивание, и клик перестал бы работать.
+    /// Значения берём системные — те же, по которым тащит проводник.
+    /// </summary>
+    private void OnBubbleMove(object sender, MouseEventArgs e)
+    {
+        if (_dragged || e.LeftButton != MouseButtonState.Pressed) return;
+        if (sender is not FrameworkElement fe || fe.Tag is not MsgVm m) return;
+        if (!m.CanDragOut) { DragLog($"пропуск: тащить нечего (файл={m.IsFile})"); return; }
+
+        var p = e.GetPosition(this);
+        if (Math.Abs(p.X - _pressAt.X) < SystemParameters.MinimumHorizontalDragDistance &&
+            Math.Abs(p.Y - _pressAt.Y) < SystemParameters.MinimumVerticalDragDistance) return;
+
+        var data = BuildDragData(m);
+        if (data is null) { DragLog("пропуск: нечего положить в объект данных"); return; }
+
+        // Ставим ДО начала перетаскивания: DoDragDrop не возвращает
+        // управление, пока пользователь не отпустит кнопку.
+        _dragged = true;
+        _draggingOut = true;
+        try
+        {
+            // ТОЛЬКО Copy, и для текста тоже.
+            //
+            // Разрешать Move нельзя: перенос обязывает источник удалить
+            // оригинал, а удалять нам нечего — сообщение остаётся в ленте.
+            // Приёмник, которому дали выбор, выбирал именно Move (видно в
+            // журнале), после чего операция считалась выполненной, и текст не
+            // вставлялся никуда. Файлу Move запрещён по другой причине:
+            // проводник УНЁС бы принятый файл из папки приёма вместо копии.
+            DragLog($"старт: {(m.IsFile ? "файл" : $"текст {m.Text.Length} симв.")}, " +
+                    $"форматы = [{string.Join(", ", data.GetFormats())}]");
+            var result = DragDrop.DoDragDrop(fe, data, DragDropEffects.Copy);
+            DragLog($"конец: приёмник вернул {result}");
+            if (result == DragDropEffects.None) Status("принимающая программа не взяла");
+        }
+        catch (Exception ex)
+        {
+            DragLog("ОШИБКА: " + ex);
+            Status(ex.Message);
+        }
+        finally
+        {
+            _draggingOut = false;
+            _dragDepth = 0;
+            DropHint.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    /// <summary>
+    /// Что именно уедет в принимающую программу.
+    ///
+    /// Текст кладётся ОДНИМ вызовом под UnicodeText, и этого достаточно:
+    /// WPF сам достраивает к нему ANSI-вариант Text и StringFormat, потому
+    /// что autoConvert включён по умолчанию. Раньше здесь стояли два вызова
+    /// SetText подряд, чтобы «добавить» ANSI руками, — они записывали одну и
+    /// ту же строку дважды и, судя по всему, ломали объект целиком: текст не
+    /// принимала ни одна программа, включая обычное текстовое поле.
+    ///
+    /// Файлу хватает FileDrop: путь и есть путь.
+    /// </summary>
+    private DataObject? BuildDragData(MsgVm m)
+    {
+        if (m.IsFile)
+        {
+            if (!m.CanReveal) return null;
+            if (File.Exists(m.FilePath)) return new DataObject(DataFormats.FileDrop, new[] { m.FilePath });
+            Status("файла больше нет на диске");
+            return null;
+        }
+
+        var text = m.Text;
+        return text.Length == 0 ? null : new DataObject(DataFormats.UnicodeText, text);
+    }
+
+    /// <summary>
+    /// Запись хода перетаскивания в журнал рядом с журналом ядра.
+    ///
+    /// Жест нельзя воспроизвести без живой мыши, поэтому единственный способ
+    /// понять, где обрывается цепочка — записать её шаги там, где их видно
+    /// после попытки: не начался жест, не собрались данные или приёмник
+    /// отказался. Пишется только во время перетаскивания, лента не трогается.
+    /// </summary>
+    private static void DragLog(string line)
+    {
+        try
+        {
+            var dir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "lanchat");
+            Directory.CreateDirectory(dir);
+            var path = Path.Combine(dir, "client.log");
+
+            // Простейшая ротация, как у журнала ядра: записи вспомогательные,
+            // история прошлых недель ценности не имеет, а расти без предела
+            // файл в профиле пользователя не должен.
+            var info = new FileInfo(path);
+            if (info.Exists && info.Length > 256 * 1024) info.Delete();
+
+            File.AppendAllText(path,
+                $"{DateTime.Now:HH:mm:ss} перетаскивание {line}{Environment.NewLine}");
+        }
+        catch
+        {
+            // Диагностика не имеет права ронять то, что диагностирует.
+        }
+    }
+
     // ---------- клик по сообщению ----------
 
     private async void OnBubbleClick(object sender, MouseButtonEventArgs e)
     {
+        // Перетаскивание кончается отпусканием кнопки, то есть тем же
+        // событием, что и щелчок. Без этой проверки каждый вынос файла
+        // заодно открывал бы папку.
+        if (_dragged) { _dragged = false; return; }
         if (sender is not FrameworkElement fe || fe.Tag is not MsgVm m) return;
         try
         {
@@ -132,23 +274,29 @@ public partial class MainWindow : Window
 
     protected override void OnDragEnter(DragEventArgs e)
     {
+        if (_draggingOut) return;
         _dragDepth++;
         if (e.Data.GetDataPresent(DataFormats.FileDrop)) DropHint.Visibility = Visibility.Visible;
     }
 
     protected override void OnDragLeave(DragEventArgs e)
     {
+        if (_draggingOut) return;
         if (--_dragDepth <= 0) { _dragDepth = 0; DropHint.Visibility = Visibility.Collapsed; }
     }
 
     protected override void OnDragOver(DragEventArgs e)
     {
-        e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None;
+        // Свой же файл, который человек тащит наружу, окно принимать не
+        // должно: отпустив его над чатом, он отправил бы файл соседям ещё раз.
+        e.Effects = !_draggingOut && e.Data.GetDataPresent(DataFormats.FileDrop)
+            ? DragDropEffects.Copy : DragDropEffects.None;
         e.Handled = true;
     }
 
     protected override async void OnDrop(DragEventArgs e)
     {
+        if (_draggingOut) return;
         _dragDepth = 0;
         DropHint.Visibility = Visibility.Collapsed;
         if (e.Data.GetData(DataFormats.FileDrop) is not string[] paths || paths.Length == 0) return;

@@ -51,12 +51,25 @@ function New-Shortcut($path) {
     [Runtime.InteropServices.Marshal]::ReleaseComObject($sh) | Out-Null
 }
 
-# Просим ядро выйти штатно: принудительное снятие не даёт отправить
-# Windows NIM_DELETE, и значок остаётся в трее «призраком».
+# Просим работающие процессы выйти штатно: принудительное снятие не даёт
+# ядру отправить Windows NIM_DELETE, и значок остаётся в трее «призраком».
+#
+# Порядок важен и разный для окна и для ядра. Окно на /api/quit не реагирует
+# вовсе — этот запрос адресован ядру, — поэтому раньше оно честно висело
+# отведённые шесть секунд и снималось принудительно на каждой установке.
+# Окну нужно системное «закройся» (CloseMainWindow), ядру — /api/quit.
 function Stop-LanChat {
-    $procs = Get-Process lanchat, LanChat -ErrorAction SilentlyContinue
-    if (-not $procs) { return }
+    if (-not (Get-Process lanchat, LanChat -ErrorAction SilentlyContinue)) { return }
     Say "прошу работающий экземпляр завершиться"
+
+    # 1. Окно. Отличаем его от ядра по пути: имена файлов различаются только
+    #    регистром, а Windows регистр не различает — по имени не разделить.
+    $core = Join-Path $env:LOCALAPPDATA "LanChat\core\lanchat.exe"
+    Get-Process lanchat, LanChat -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -and $_.Path -ne $core } |
+        ForEach-Object { $_.CloseMainWindow() | Out-Null }
+
+    # 2. Ядро.
     try {
         Invoke-RestMethod "http://127.0.0.1:8848/api/quit" -Method Post `
             -Body "{}" -ContentType "application/json" -TimeoutSec 5 | Out-Null
@@ -64,7 +77,7 @@ function Stop-LanChat {
 
     for ($i = 0; $i -lt 30; $i++) {
         if (-not (Get-Process lanchat, LanChat -ErrorAction SilentlyContinue)) {
-            Ok "вышел штатно"
+            Ok "вышли штатно"
             return
         }
         Start-Sleep -Milliseconds 200

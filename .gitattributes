@@ -9,7 +9,13 @@
 * text=auto
 
 *.sh   text eol=lf
+*.py   text eol=lf
 *.go   text eol=lf
+
+# У Ubuntu-клиента нет расширения — он ставится как команда lanchat-gtk.
+# Правило по имени, иначе `text=auto` выдаст его на Windows с CRLF, и после
+# копирования на ноутбук он упадёт на строке с shebang.
+clients/linux/lanchat-gtk text eol=lf
 *.md   text eol=lf
 *.html text eol=lf
 *.mod  text eol=lf

@@ -116,14 +116,28 @@ public sealed class MsgVm : Observable
     public bool CanReveal => _m.IsFile && !_m.Pending && !_m.Failed && !string.IsNullOrEmpty(_m.Path);
     public bool CanCopy => !_m.IsFile;
 
+    /// <summary>
+    /// Путь к файлу на этом диске. Пуст у отправленных: копии на диске нет.
+    /// </summary>
+    public string FilePath => _m.Path ?? "";
+
+    /// <summary>
+    /// Можно ли вытащить содержимое из чата наружу — файл или текст.
+    ///
+    /// Существование файла здесь НЕ проверяется: свойство читается на каждом
+    /// движении мыши над лентой, а обращение к диску на такой частоте —
+    /// заметный налог. Проверка стоит там, где перетаскивание начинается.
+    /// </summary>
+    public bool CanDragOut => CanReveal || (!_m.IsFile && Text.Length > 0);
+
     public string Hint
     {
         get
         {
             if (_m.Pending) return "";
             if (_m.Failed) return "Файл не дошёл целиком — попросите отправить снова";
-            if (_m.IsFile) return CanReveal ? "Клик — открыть папку" : "Файл ушёл соседям";
-            return "Клик — в буфер обмена";
+            if (_m.IsFile) return CanReveal ? "Перетащите наружу · клик — открыть папку" : "Файл ушёл соседям";
+            return "Перетащите наружу · клик — в буфер обмена";
         }
     }
 

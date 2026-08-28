@@ -1,0 +1,1318 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+LanChat — окно чата для Linux (GTK 4).
+
+Это ТОЛЬКО окно. Сеть, буфер обмена и лента живут в ядре (lanchat),
+которое работает фоновой службой; окно подключается к его локальному
+API, а закрывшись — освобождает свою память целиком. Контракт ядра
+описан в docs/api.md, и он же — единственное, на что окно опирается.
+
+Почему Python и GTK, а не Go: окно на Go под GTK требует cgo и сборки
+на самой Ubuntu, тогда как ядро собирается на Windows одной командой и
+копируется файлом. PyGObject в Ubuntu уже стоит, компилировать нечего,
+и клиент остаётся одним файлом, который можно прочитать целиком.
+
+⚠️ Текст кладётся в буфер обмена ТОЛЬКО через POST /api/copy. Если
+записать буфер средствами GTK, наблюдатель ядра увидит это как новое
+копирование пользователя и разошлёт по сети — сообщение уедет обратно
+отправителю. Ядро подавляет эхо лишь для того, что записало само.
+"""
+
+import http.client
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import date, datetime
+
+import gi
+
+# Проверяем ДО импорта Gtk: без версии PyGObject возьмёт что найдёт и
+# упадёт где-нибудь глубже, где сообщение уже не объяснит, чего не хватает.
+try:
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("GdkPixbuf", "2.0")
+except ValueError:
+    sys.stderr.write(
+        "LanChat: не найден GTK 4 для Python.\n"
+        "Поставьте:  sudo apt install -y python3-gi gir1.2-gtk-4.0\n"
+    )
+    sys.exit(1)
+
+from gi.repository import (Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk,  # noqa: E402
+                           Pango)
+
+APP_ID = "ru.recca.LanChat"
+DEFAULT_PORT = 8848
+
+# Сколько последних сообщений держит окно. Ядро хранит 300 — это его дело,
+# история переживает перезапуск и лежит на диске. Окну столько не нужно:
+# программа про «удобно передать», а не про переписку.
+HISTORY_LIMIT = 60
+
+# Во сколько пикселей по ширине раскодировать превью. Снимок экрана 4K в
+# полном разрешении занял бы под 30 МБ, а вся затея с нативным клиентом
+# начата ради памяти.
+PREVIEW_WIDTH = 460
+
+IMAGE_EXT = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
+
+
+# ────────────────────────────────────────────────────────── вспомогательное
+
+
+def ui(fn, *args):
+    """Выполнить в потоке интерфейса. Сеть живёт в рабочих потоках, и
+    трогать оттуда виджеты нельзя — GTK не потокобезопасен."""
+
+    def run():
+        fn(*args)
+        return GLib.SOURCE_REMOVE
+
+    GLib.idle_add(run)
+
+
+def bg(fn):
+    """Запустить в фоне. Демон — чтобы закрытие окна не ждало сеть."""
+    threading.Thread(target=fn, daemon=True).start()
+
+
+def human_size(n):
+    if not n or n <= 0:
+        return "0 Б"
+    units = ("Б", "КБ", "МБ", "ГБ")
+    v, i = float(n), 0
+    while v >= 1024 and i < len(units) - 1:
+        v /= 1024
+        i += 1
+    return f"{v:.0f} {units[i]}" if i == 0 else f"{v:.1f} {units[i]}"
+
+
+def human_time(ms):
+    try:
+        t = datetime.fromtimestamp(ms / 1000)
+    except (ValueError, OSError, TypeError):
+        return ""
+    return t.strftime("%H:%M") if t.date() == date.today() else t.strftime("%d.%m %H:%M")
+
+
+class ApiError(Exception):
+    pass
+
+
+# ────────────────────────────────────────────────────────────────── API ядра
+
+
+class Api:
+    """Клиент локального API. Ошибки ядра написаны для человека —
+    показываем их как есть, ничего не переписывая."""
+
+    def __init__(self, port=DEFAULT_PORT):
+        self.port = port
+        self.base = f"http://127.0.0.1:{port}"
+
+    def _call(self, path, data=None, timeout=30):
+        body, headers = None, {}
+        if data is not None:
+            # Кодировку задаём явно и отдаём готовые байты: ядро принимает
+            # ровно то, что пришло, и чинить испорченную кириллицу не умеет.
+            body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json; charset=utf-8"
+        req = urllib.request.Request(
+            self.base + path, data=body, headers=headers,
+            method="POST" if data is not None else "GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                raw = r.read()
+        except urllib.error.HTTPError as e:
+            text = ""
+            try:
+                text = json.loads(e.read().decode("utf-8")).get("error", "")
+            except Exception:
+                pass
+            raise ApiError(text or f"ядро ответило {e.code}")
+        except urllib.error.URLError as e:
+            raise ApiError(f"ядро недоступно: {e.reason}")
+        except OSError as e:
+            raise ApiError(f"ядро недоступно: {e}")
+        if not raw:
+            return {}
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except ValueError:
+            return {}
+
+    # --- состояние
+
+    def ping(self, timeout=0.8):
+        try:
+            return self._call("/api/ping", timeout=timeout).get("app") == "lanchat"
+        except ApiError:
+            return False
+
+    def state(self):
+        return self._call("/api/state")
+
+    def send_text(self, text):
+        return self._call("/api/send", {"text": text})
+
+    def send_clip(self):
+        return self._call("/api/send-clip", {})
+
+    def copy(self, msg_id):
+        return self._call("/api/copy", {"id": msg_id})
+
+    def reveal(self, msg_id):
+        return self._call("/api/reveal", {"id": msg_id})
+
+    def open_downloads(self):
+        return self._call("/api/open-downloads", {})
+
+    def clear(self):
+        return self._call("/api/clear", {})
+
+    def quit_core(self):
+        return self._call("/api/quit", {})
+
+    def autostart(self):
+        return bool(self._call("/api/autostart").get("on"))
+
+    def set_autostart(self, on):
+        return bool(self._call("/api/autostart", {"on": bool(on)}).get("on"))
+
+    def save_settings(self, name, secret, download_dir, auto_sync, beep):
+        r = self._call("/api/settings", {
+            "name": name, "secret": secret, "download_dir": download_dir,
+            "auto_sync": auto_sync, "beep": beep,
+        })
+        return r.get("state") or {}
+
+    def file_bytes(self, msg_id, timeout=60):
+        url = f"{self.base}/api/file?id={urllib.parse.quote(msg_id)}"
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            return r.read()
+
+    # --- поток событий
+
+    def listen(self, on_event, alive):
+        """Читает поток, пока не оборвётся. Возвращается при обрыве —
+        решение о переподключении принимает вызывающая сторона."""
+        req = urllib.request.Request(
+            self.base + "/api/events", headers={"Accept": "text/event-stream"})
+        # Без таймаута намеренно: поток живёт часами, а ядро само шлёт
+        # пустышку раз в 20 секунд, чтобы соединение не сочли мёртвым.
+        with urllib.request.urlopen(req) as r:
+            for raw in r:
+                if not alive():
+                    return
+                line = raw.decode("utf-8", "replace").rstrip("\r\n")
+                if not line or line[0] == ":" or not line.startswith("data: "):
+                    continue
+                try:
+                    on_event(json.loads(line[6:]))
+                except ValueError:
+                    continue
+
+    # --- отправка файлов
+
+    def send_files(self, paths, progress):
+        paths = [p for p in paths if os.path.isfile(p)]
+        if not paths:
+            raise ApiError("нечего отправлять")
+        body = _Multipart(paths, progress)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=1800)
+        try:
+            conn.request("POST", "/api/send-file", body=body, headers={
+                "Content-Type": f"multipart/form-data; boundary={body.boundary}",
+                "Content-Length": str(body.content_length),
+            })
+            resp = conn.getresponse()
+            raw = resp.read()
+            if resp.status >= 400:
+                try:
+                    text = json.loads(raw.decode("utf-8")).get("error", "")
+                except Exception:
+                    text = ""
+                raise ApiError(text or f"ядро ответило {resp.status}")
+            return json.loads(raw.decode("utf-8")) if raw else {}
+        except OSError as e:
+            raise ApiError(f"не удалось отправить: {e}")
+        finally:
+            conn.close()
+
+
+class _Multipart:
+    """Тело multipart, читаемое кусками.
+
+    Файл в гигабайт не должен оказаться в памяти целиком — ради этого
+    здесь и лежит собственный read() вместо готовой сборки байтов.
+    http.client сам вызовет его блоками, раз Content-Length задан.
+    """
+
+    def __init__(self, paths, progress):
+        self.boundary = "----lanchat" + uuid.uuid4().hex
+        self._progress = progress
+        self._chunks = []
+        self._bytes_total = 0
+
+        for p in paths:
+            size = os.path.getsize(p)
+            # Кавычки и переводы строк в имени сломали бы заголовок части.
+            name = os.path.basename(p).replace('"', "'").replace("\r", " ").replace("\n", " ")
+            head = (
+                f"--{self.boundary}\r\n"
+                f'Content-Disposition: form-data; name="file"; filename="{name}"\r\n'
+                f"Content-Type: application/octet-stream\r\n\r\n"
+            ).encode("utf-8")
+            self._chunks.append(("b", head))
+            self._chunks.append(("f", p, size))
+            self._chunks.append(("b", b"\r\n"))
+            self._bytes_total += size
+        self._chunks.append(("b", f"--{self.boundary}--\r\n".encode("utf-8")))
+
+        self.content_length = sum(
+            len(c[1]) if c[0] == "b" else c[2] for c in self._chunks)
+        self._i = 0
+        self._cur = None
+        self._sent = 0
+
+    def _open(self, chunk):
+        return io.BytesIO(chunk[1]) if chunk[0] == "b" else open(chunk[1], "rb")
+
+    def read(self, n=-1):
+        if n is None or n < 0:
+            n = 1 << 20
+        out = bytearray()
+        while len(out) < n and self._i < len(self._chunks):
+            if self._cur is None:
+                self._cur = self._open(self._chunks[self._i])
+            part = self._cur.read(n - len(out))
+            if not part:
+                self._cur.close()
+                self._cur = None
+                self._i += 1
+                continue
+            out += part
+            if self._chunks[self._i][0] == "f" and self._bytes_total:
+                self._sent += len(part)
+                self._progress(min(1.0, self._sent / self._bytes_total))
+        return bytes(out)
+
+
+# ────────────────────────────────────────────────────────────────── ядро рядом
+
+
+def find_core():
+    """Где лежит ядро. Рядом с клиентом — на случай запуска из папки
+    сборки, дальше PATH и ~/.local/bin, куда его кладёт установщик."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    candidates = [
+        os.path.join(here, "lanchat"),
+        shutil.which("lanchat"),
+        os.path.expanduser("~/.local/bin/lanchat"),
+    ]
+    for p in candidates:
+        if p and os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return None
+
+
+def ensure_core(api):
+    """Поднимает ядро, если его нет. Возвращает текст беды или None.
+
+    Закрытие окна ядро НЕ останавливает — в этом весь смысл разделения,
+    поэтому и запускать его нужно отдельным сеансом, а не потомком окна.
+    """
+    if api.ping():
+        return None
+    core = find_core()
+    if not core:
+        return ("Ядро LanChat не запущено и не найдено на диске.\n\n"
+                "Запустите службу:  systemctl --user start lanchat")
+    try:
+        subprocess.Popen(
+            [core, "-daemon"],
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL)
+    except OSError as e:
+        return f"Не удалось запустить ядро {core}:\n{e}"
+
+    for _ in range(40):
+        if api.ping():
+            return None
+        time.sleep(0.2)
+    return ("Ядро запущено, но не отвечает.\n\n"
+            "Журнал:  ~/.config/lanchat/lanchat.log")
+
+
+# ───────────────────────────────────────────────────────────────────── стиль
+
+CSS = """
+.bubble {
+  background-color: rgba(128,128,128,0.16);
+  border-radius: 13px;
+  padding: 8px 11px;
+}
+.bubble.mine {
+  background-color: #c8351f;
+  color: #ffffff;
+}
+.meta { font-size: 11px; opacity: 0.72; }
+.hint { font-size: 10px; opacity: 0.5; }
+.tag  {
+  font-size: 9px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background-color: rgba(128,128,128,0.28);
+}
+.mono { font-family: monospace; font-size: 12px; }
+.warn {
+  background-color: rgba(215,25,0,0.14);
+  border-radius: 9px;
+  padding: 7px 9px;
+  font-size: 12px;
+}
+.status { font-size: 11px; color: #d71900; }
+.muted  { font-size: 11px; opacity: 0.65; }
+.dot-on  { color: #34d399; }
+.dot-off { color: rgba(128,128,128,0.7); }
+"""
+
+
+def install_css():
+    provider = Gtk.CssProvider()
+    try:
+        provider.load_from_string(CSS)          # GTK 4.12+
+    except AttributeError:
+        provider.load_from_data(CSS.encode("utf-8"))
+    Gtk.StyleContext.add_provider_for_display(
+        Gdk.Display.get_default(), provider,
+        Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+
+# ─────────────────────────────────────────────────────────────────── сообщение
+
+
+def looks_mono(text):
+    """Моноширинный шрифт для команд, путей и JSON — их так читают."""
+    t = (text or "").strip()
+    if not t or len(t) > 400:
+        return False
+    low = t.lower()
+    return (low.startswith("http")
+            or t[0] in "{["
+            or low.startswith(("ssh ", "sudo ", "git ", "cd ", "bash ", "systemctl ", "apt "))
+            or t.startswith("/")
+            or (len(t) > 2 and t[1] == ":" and t[2] == "\\"))
+
+
+class Bubble(Gtk.ListBoxRow):
+    """Одно сообщение. Строится один раз, дальше только обновляется:
+    ядро присылает одно и то же id по многу раз — файл сначала
+    «принимается», потом принят."""
+
+    def __init__(self, msg, api):
+        super().__init__(selectable=False, activatable=True)
+        self.api = api
+        self.msg = msg
+        self.id = msg.get("id", "")
+        self._preview_done = False
+
+        self.set_margin_bottom(9)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        box.add_css_class("bubble")
+        box.set_halign(Gtk.Align.END if msg.get("mine") else Gtk.Align.START)
+        self.set_child(box)
+        self.box = box
+
+        # Кто и когда
+        head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.l_author = Gtk.Label(xalign=0)
+        self.l_author.add_css_class("meta")
+        self.l_time = Gtk.Label(xalign=0)
+        self.l_time.add_css_class("meta")
+        self.l_tag = Gtk.Label(label="буфер")
+        self.l_tag.add_css_class("tag")
+        head.append(self.l_author)
+        head.append(self.l_time)
+        head.append(self.l_tag)
+        box.append(head)
+
+        if msg.get("kind") == "file":
+            self._build_file(box)
+        else:
+            self._build_text(box)
+
+        self.l_hint = Gtk.Label(xalign=0)
+        self.l_hint.add_css_class("hint")
+        box.append(self.l_hint)
+
+        self.update(msg)
+
+    # --- разметка
+
+    def _build_text(self, box):
+        self.l_text = Gtk.Label(xalign=0, wrap=True, max_width_chars=44)
+        # WORD_CHAR, а не WORD: длинная ссылка без пробелов иначе растянула
+        # бы пузырь на всю ширину экрана и утащила окно за собой.
+        self.l_text.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        box.append(self.l_text)
+
+        self._install_drag_source(box)
+
+    def _build_file(self, box):
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.l_icon = Gtk.Label()
+        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        self.l_name = Gtk.Label(xalign=0, wrap=True, max_width_chars=36)
+        self.l_note = Gtk.Label(xalign=0)
+        self.l_note.add_css_class("meta")
+        col.append(self.l_name)
+        col.append(self.l_note)
+        row.append(self.l_icon)
+        row.append(col)
+        box.append(row)
+
+        self.progress = Gtk.ProgressBar(show_text=True)
+        self.progress.set_visible(False)
+        box.append(self.progress)
+
+        self.picture = Gtk.Picture()
+        self.picture.set_can_shrink(True)
+        self.picture.set_halign(Gtk.Align.START)
+        self.picture.set_size_request(-1, -1)
+        self.picture.set_visible(False)
+        box.append(self.picture)
+
+        self._install_drag_source(box)
+
+    # --- вытащить содержимое из чата наружу
+
+    def _install_drag_source(self, widget):
+        """Пузырь — источник перетаскивания: и файл, и текст.
+
+        Контроллер ставится один раз и навсегда, даже если файл ещё
+        принимается: решение «есть что тащить» принимается в момент захвата,
+        когда путь уже известен. Ставить его позже пришлось бы из обновления
+        сообщения, а это лишний повод перебирать виджеты на каждый тик
+        прогресса.
+        """
+        src = Gtk.DragSource(actions=Gdk.DragAction.COPY)
+        src.connect("prepare", self._on_drag_prepare)
+        src.connect("drag-begin", self._on_drag_begin)
+        src.connect("drag-end", self._on_drag_end)
+        widget.add_controller(src)
+
+    def _on_drag_prepare(self, _src, _x, _y):
+        if self.msg.get("kind") == "file":
+            return self._file_content()
+        return self._text_content()
+
+    def _text_content(self):
+        """Текст сообщения для принимающей программы.
+
+        Значение-строка даёт GTK право самому разложить его по всем текстовым
+        форматам, включая `UTF8_STRING`, — именно его ждёт эмулятор терминала,
+        куда обычная вставка не проходит без Ctrl+Shift+V. Сырой `text/plain`
+        добавлен вторым на случай приёмника, который знает только его.
+        """
+        text = self.msg.get("text") or ""
+        if not text:
+            return None
+        providers = []
+        for make in (
+            lambda: Gdk.ContentProvider.new_for_value(GObject.Value(str, text)),
+            lambda: Gdk.ContentProvider.new_for_bytes(
+                "text/plain;charset=utf-8", GLib.Bytes.new(text.encode("utf-8"))),
+        ):
+            try:
+                providers.append(make())
+            except Exception:
+                continue
+        if not providers:
+            return None
+        return Gdk.ContentProvider.new_union(providers)
+
+    def _file_content(self):
+        path = self.msg.get("path")
+        if not path or self.msg.get("pending") or self.msg.get("failed"):
+            return None
+        if not os.path.isfile(path):
+            return None
+        gfile = Gio.File.new_for_path(path)
+
+        # Форматов даём три, от самого точного к самому переносимому: часть
+        # программ понимает список файлов, часть — одиночный файл, а
+        # text/uri-list принимают практически все, включая браузеры и поля
+        # загрузки на страницах.
+        providers = []
+        for make in (
+            lambda: Gdk.ContentProvider.new_for_value(
+                GObject.Value(Gdk.FileList, Gdk.FileList.new_from_list([gfile]))),
+            lambda: Gdk.ContentProvider.new_for_value(GObject.Value(Gio.File, gfile)),
+            lambda: Gdk.ContentProvider.new_for_bytes(
+                "text/uri-list", GLib.Bytes.new((gfile.get_uri() + "\r\n").encode("utf-8"))),
+        ):
+            try:
+                providers.append(make())
+            except Exception:
+                # Gdk.FileList есть с GTK 4.8. Пропущенный формат — минус одна
+                # программа-приёмник, а не отказ перетаскивания.
+                continue
+        if not providers:
+            return None
+        return Gdk.ContentProvider.new_union(providers)
+
+    def _on_drag_begin(self, src, _drag):
+        # Окно принимает файлы и от самого себя тоже. Отпущенный над чатом
+        # собственный файл уехал бы соседям второй раз — помечаем, что тащим
+        # наружу, и приём на это время выключается.
+        self._flag_window(True)
+        # Картинка под курсором показывает, ЧТО именно тащат. Без неё курсор
+        # выглядит одинаково для файла и для пустоты. У текстового пузыря
+        # picture нет вовсе — getattr, а не try, чтобы это было видно.
+        picture = getattr(self, "picture", None)
+        if picture is None or not picture.get_visible():
+            return
+        try:
+            paintable = picture.get_paintable()
+            if paintable is not None:
+                src.set_icon(paintable, 0, 0)
+        except Exception:
+            pass
+
+    def _on_drag_end(self, _src, _drag, _delete_data):
+        self._flag_window(False)
+
+    def _flag_window(self, value):
+        window = self.get_root()
+        if window is not None:
+            window.dragging_out = value
+
+    # --- обновление
+
+    def update(self, msg):
+        was_pending = self.msg.get("pending")
+        self.msg = msg
+
+        mine = bool(msg.get("mine"))
+        self.box.set_halign(Gtk.Align.END if mine else Gtk.Align.START)
+        if mine:
+            self.box.add_css_class("mine")
+        else:
+            self.box.remove_css_class("mine")
+
+        self.l_author.set_text("вы" if mine else (msg.get("from") or "сосед"))
+        self.l_time.set_text(human_time(msg.get("ts", 0)))
+        self.l_tag.set_visible(bool(msg.get("auto")))
+
+        if msg.get("kind") == "file":
+            self._update_file(msg, was_pending)
+        else:
+            text = msg.get("text") or ""
+            self.l_text.set_text(text)
+            if looks_mono(text):
+                self.l_text.add_css_class("mono")
+            else:
+                self.l_text.remove_css_class("mono")
+
+        self.l_hint.set_text(self._hint())
+        self.l_hint.set_visible(bool(self.l_hint.get_text()))
+
+    def _update_file(self, msg, was_pending):
+        size = msg.get("file_size") or 0
+        failed, pending = bool(msg.get("failed")), bool(msg.get("pending"))
+
+        self.l_icon.set_text("⚠" if failed else "⏳" if pending else
+                             "🖼" if self.is_image else "📎")
+        self.l_name.set_text(msg.get("file_name") or "файл")
+
+        if failed:
+            note = f"{human_size(size)} · обрыв при приёме"
+        elif pending:
+            note = f"{human_size(size)} · принимается…"
+        elif msg.get("path"):
+            note = f"{human_size(size)} · принят"
+        else:
+            note = f"{human_size(size)} · отправлен"
+        self.l_note.set_text(note)
+
+        self.progress.set_visible(pending)
+        if pending:
+            got = msg.get("received") or 0
+            frac = min(1.0, got / size) if size else 0.0
+            self.progress.set_fraction(frac)
+            self.progress.set_text(f"{human_size(got)} из {human_size(size)} · {frac * 100:.0f}%")
+
+        # Превью тянем, когда файл дошёл: у недокачанного его ещё нет.
+        if not pending and not failed and (was_pending or not self._preview_done):
+            self._load_preview()
+
+    @property
+    def is_image(self):
+        return (self.msg.get("file_name") or "").lower().endswith(IMAGE_EXT)
+
+    def _load_preview(self):
+        if self._preview_done or not self.is_image or not self.msg.get("path"):
+            return
+        self._preview_done = True
+        msg_id = self.id
+
+        def work():
+            try:
+                data = self.api.file_bytes(msg_id)
+                loader = GdkPixbuf.PixbufLoader()
+
+                def on_size(ld, w, h):
+                    # Уменьшаем ПРИ раскодировании, а не после: иначе полный
+                    # кадр всё равно успел бы развернуться в памяти.
+                    if w > PREVIEW_WIDTH:
+                        ld.set_size(PREVIEW_WIDTH, max(1, int(h * PREVIEW_WIDTH / w)))
+
+                loader.connect("size-prepared", on_size)
+                loader.write(data)
+                loader.close()
+                pixbuf = loader.get_pixbuf()
+                if pixbuf:
+                    ui(self._show_preview, Gdk.Texture.new_for_pixbuf(pixbuf))
+            except Exception:
+                # Превью — украшение. Не вышло — сообщение всё равно на месте.
+                pass
+
+        bg(work)
+
+    def _show_preview(self, texture):
+        w, h = texture.get_width(), texture.get_height()
+        if h > 300:                       # высокие снимки не должны занимать экран
+            w, h = max(1, int(w * 300 / h)), 300
+        self.picture.set_paintable(texture)
+        self.picture.set_size_request(w, h)
+        self.picture.set_visible(True)
+
+    # --- поведение по клику
+
+    @property
+    def can_copy(self):
+        return self.msg.get("kind") != "file"
+
+    @property
+    def can_reveal(self):
+        m = self.msg
+        return (m.get("kind") == "file" and not m.get("pending")
+                and not m.get("failed") and bool(m.get("path")))
+
+    def _hint(self):
+        m = self.msg
+        if m.get("pending"):
+            return ""
+        if m.get("failed"):
+            return "Файл не дошёл целиком — попросите отправить снова"
+        if m.get("kind") == "file":
+            return ("Перетащите наружу · клик — открыть папку" if self.can_reveal
+                    else "Файл ушёл соседям")
+        return "Перетащите наружу · клик — в буфер обмена"
+
+
+# ──────────────────────────────────────────────────────────────────── окно
+
+
+class ChatWindow(Gtk.ApplicationWindow):
+    def __init__(self, app, api):
+        super().__init__(application=app, title="LanChat",
+                         default_width=520, default_height=760)
+        self.api = api
+        self.state = {}
+        self.bubbles = {}
+        self.order = []
+        self.at_bottom = True
+        self._status_token = 0
+        # Взводится, пока из ленты тащат файл наружу: см. Bubble._on_drag_begin.
+        self.dragging_out = False
+
+        self._build_header()
+        self._build_body()
+        self._install_drop()
+
+    # --- разметка
+
+    def _build_header(self):
+        header = Gtk.HeaderBar()
+        title = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.l_dot = Gtk.Label(label="●")
+        self.l_dot.add_css_class("dot-off")
+        self.l_peers = Gtk.Label(label="поиск…", ellipsize=Pango.EllipsizeMode.END)
+        self.l_peers.add_css_class("muted")
+        title.append(self.l_dot)
+        title.append(self.l_peers)
+        header.set_title_widget(title)
+
+        b_settings = Gtk.Button(icon_name="emblem-system-symbolic",
+                                tooltip_text="Настройки")
+        b_settings.connect("clicked", lambda *_: SettingsDialog(self).present())
+        header.pack_end(b_settings)
+
+        b_clip = Gtk.Button(label="Буфер",
+                            tooltip_text="Отправить содержимое буфера прямо сейчас")
+        b_clip.connect("clicked", self.on_send_clip)
+        header.pack_end(b_clip)
+
+        self.set_titlebar(header)
+
+    def _build_body(self):
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.set_child(root)
+
+        self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self.list.add_css_class("background")
+        self.list.connect("row-activated", self.on_row)
+
+        self.scroll = Gtk.ScrolledWindow(vexpand=True)
+        self.scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.scroll.set_child(self.list)
+        self.list.set_margin_top(10)
+        self.list.set_margin_bottom(10)
+        self.list.set_margin_start(12)
+        self.list.set_margin_end(12)
+        root.append(self.scroll)
+
+        # Липкий низ: пока человек не ушёл читать историю, лента сама
+        # доезжает до конца при каждом новом сообщении.
+        adj = self.scroll.get_vadjustment()
+        adj.connect("value-changed", self._track_bottom)
+        adj.connect("changed", self._keep_bottom)
+
+        footer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
+        footer.set_margin_top(10)
+        footer.set_margin_bottom(10)
+        footer.set_margin_start(10)
+        footer.set_margin_end(10)
+        root.append(footer)
+
+        self.l_alone = Gtk.Label(
+            label="Второй компьютер не виден. Проверьте, что там запущен "
+                  "LanChat с тем же кодом сети и оба в одной сети.",
+            wrap=True, xalign=0)
+        self.l_alone.add_css_class("warn")
+        self.l_alone.set_visible(False)
+        footer.append(self.l_alone)
+
+        self.upload = Gtk.ProgressBar()
+        self.upload.set_visible(False)
+        footer.append(self.upload)
+
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        input_scroll = Gtk.ScrolledWindow(hexpand=True)
+        input_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        input_scroll.set_max_content_height(140)
+        input_scroll.set_propagate_natural_height(True)
+        self.input = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        self.input.set_top_margin(6)
+        self.input.set_bottom_margin(6)
+        self.input.set_left_margin(8)
+        self.input.set_right_margin(8)
+        input_scroll.set_child(self.input)
+        input_scroll.add_css_class("frame")
+
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self.on_input_key)
+        self.input.add_controller(keys)
+
+        b_send = Gtk.Button(label="Отправить")
+        b_send.add_css_class("suggested-action")
+        b_send.set_valign(Gtk.Align.END)
+        b_send.connect("clicked", lambda *_: self.send_text())
+
+        row.append(input_scroll)
+        row.append(b_send)
+        footer.append(row)
+
+        bottom = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.l_sync = Gtk.Label(xalign=0)
+        self.l_sync.add_css_class("muted")
+        self.l_status = Gtk.Label(xalign=0, hexpand=True,
+                                  ellipsize=Pango.EllipsizeMode.END)
+        self.l_status.add_css_class("status")
+        l_drop = Gtk.Label(label="Файлы — перетащите в окно")
+        l_drop.add_css_class("muted")
+        bottom.append(self.l_sync)
+        bottom.append(self.l_status)
+        bottom.append(l_drop)
+        footer.append(bottom)
+
+    def _install_drop(self):
+        # Gdk.FileList есть с GTK 4.6. Если его вдруг нет, окно должно
+        # остаться рабочим — перетаскивание тут не главное.
+        try:
+            drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
+        except (TypeError, AttributeError):
+            return
+        drop.connect("drop", self.on_drop)
+        self.add_controller(drop)
+
+    # --- прокрутка
+
+    def _track_bottom(self, adj):
+        # Запас, чтобы инерция колеса не читалась как «ушёл читать историю».
+        self.at_bottom = adj.get_value() >= adj.get_upper() - adj.get_page_size() - 60
+
+    def _keep_bottom(self, adj):
+        if self.at_bottom:
+            adj.set_value(max(0, adj.get_upper() - adj.get_page_size()))
+
+    def scroll_to_end(self):
+        def run():
+            adj = self.scroll.get_vadjustment()
+            adj.set_value(max(0, adj.get_upper() - adj.get_page_size()))
+            return GLib.SOURCE_REMOVE
+
+        # Через idle: сразу после добавления строки раскладка ещё не
+        # пересчитана, и прокрутка остановилась бы чуть выше конца.
+        GLib.idle_add(run)
+
+    # --- лента
+
+    def apply_msg(self, msg):
+        """Кладёт сообщение либо ЗАМЕНЯЕТ существующее с тем же id.
+        Добавление вместо замены дало бы дубль на каждый тик прогресса."""
+        mid = msg.get("id", "")
+        existing = self.bubbles.get(mid)
+        if existing is not None:
+            existing.update(msg)
+            return
+        bubble = Bubble(msg, self.api)
+        self.bubbles[mid] = bubble
+        self.order.append(mid)
+        self.list.append(bubble)
+
+        while len(self.order) > HISTORY_LIMIT:
+            old = self.order.pop(0)
+            row = self.bubbles.pop(old, None)
+            if row is not None:
+                self.list.remove(row)
+        if self.at_bottom:
+            self.scroll_to_end()
+
+    def reset(self, history):
+        for mid in self.order:
+            row = self.bubbles.get(mid)
+            if row is not None:
+                self.list.remove(row)
+        self.bubbles.clear()
+        self.order.clear()
+        for msg in (history or [])[-HISTORY_LIMIT:]:
+            self.apply_msg(msg)
+        self.at_bottom = True
+        self.scroll_to_end()
+
+    def set_state(self, state):
+        self.state = state or {}
+        on = bool(self.state.get("auto_sync"))
+        self.l_sync.set_text("Автосинк буфера включён" if on else "Автосинк выключен")
+        self.set_peers(self.state.get("peers") or [])
+
+    def set_peers(self, peers):
+        names = [p.get("name") or "?" for p in peers if p.get("online")]
+        online = bool(names)
+        self.l_peers.set_text(", ".join(names) if online else "никого не видно")
+        self.l_dot.remove_css_class("dot-on" if not online else "dot-off")
+        self.l_dot.add_css_class("dot-on" if online else "dot-off")
+        self.l_alone.set_visible(not online)
+
+    def status(self, text):
+        self.l_status.set_text(text or "")
+        if not text:
+            return
+        self._status_token += 1
+        token = self._status_token
+
+        def clear():
+            if token == self._status_token:
+                self.l_status.set_text("")
+            return GLib.SOURCE_REMOVE
+
+        GLib.timeout_add_seconds(4, clear)
+
+    # --- действия
+
+    def on_input_key(self, _ctrl, keyval, _code, state):
+        if keyval not in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            return False
+        if state & Gdk.ModifierType.SHIFT_MASK:
+            return False              # перенос строки
+        self.send_text()
+        return True
+
+    def send_text(self):
+        buf = self.input.get_buffer()
+        text = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False).strip()
+        if not text:
+            return
+        buf.set_text("")
+        # Снимаем состояние здесь, в потоке интерфейса: виджеты из рабочего
+        # потока трогать нельзя, а различить «никто не принял» и «соседей
+        # нет» без него не выйдет — для человека это разные новости.
+        online = not self.l_alone.get_visible()
+
+        def work():
+            try:
+                r = self.api.send_text(text)
+                if r.get("delivered"):
+                    ui(self.status, "")
+                else:
+                    ui(self.status, "отправлено, но никто не принял" if online
+                       else "соседей нет онлайн")
+            except ApiError as e:
+                ui(self.status, str(e))
+
+        bg(work)
+
+    def on_send_clip(self, *_):
+        def work():
+            try:
+                r = self.api.send_clip()
+                ui(self.status, "буфер отправлен" if r.get("delivered")
+                   else "буфер отправлен, соседей нет онлайн")
+            except ApiError as e:
+                ui(self.status, str(e))
+
+        bg(work)
+
+    def on_row(self, _list, row):
+        if not isinstance(row, Bubble):
+            return
+
+        def work():
+            try:
+                if row.can_copy:
+                    # Через ядро, а не через буфер GTK: иначе наблюдатель
+                    # ядра примет это за новое копирование и разошлёт текст
+                    # обратно по сети.
+                    self.api.copy(row.id)
+                    ui(self.status, "скопировано в буфер обмена")
+                elif row.can_reveal:
+                    self.api.reveal(row.id)
+            except ApiError as e:
+                ui(self.status, str(e))
+
+        bg(work)
+
+    def on_drop(self, _target, value, _x, _y):
+        if self.dragging_out:
+            return False          # свой же файл, вытаскиваемый наружу
+        try:
+            files = value.get_files()
+        except AttributeError:
+            return False
+        paths = [f.get_path() for f in files if f.get_path()]
+        if not paths:
+            return False
+        self.send_files(paths)
+        return True
+
+    def send_files(self, paths):
+        self.upload.set_fraction(0)
+        self.upload.set_visible(True)
+        self.status(f"отправляю {len(paths)} файл(ов)…")
+
+        def work():
+            try:
+                r = self.api.send_files(paths, lambda f: ui(self.upload.set_fraction, f))
+                ui(self.status, "файлы доставлены" if r.get("delivered")
+                   else "файлы отправлены, соседей нет онлайн")
+            except ApiError as e:
+                ui(self.status, str(e))
+            finally:
+                ui(self.upload.set_visible, False)
+
+        bg(work)
+
+
+# ─────────────────────────────────────────────────────────────────── настройки
+
+
+class SettingsDialog(Gtk.Window):
+    def __init__(self, parent):
+        super().__init__(title="Настройки LanChat", transient_for=parent,
+                         modal=True, default_width=460)
+        self.parent = parent
+        self.api = parent.api
+        s = parent.state or {}
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box.set_margin_top(16)
+        box.set_margin_bottom(16)
+        box.set_margin_start(16)
+        box.set_margin_end(16)
+        self.set_child(box)
+
+        self.f_name = self._field(box, "Имя этого компьютера", s.get("name", ""))
+
+        self.f_secret = self._field(box, "Код сети — должен совпадать на всех компьютерах",
+                                    s.get("secret", ""), button="Скопировать",
+                                    on_click=self.on_copy_secret)
+
+        self.f_dir = self._field(box, "Куда складывать принятые файлы",
+                                 s.get("download_dir", ""), button="Открыть",
+                                 on_click=self.on_open_dir)
+
+        self.sw_sync = self._switch(box, "Синхронизировать буфер обмена",
+                                    bool(s.get("auto_sync")))
+        self.sw_auto = self._switch(box, "Запускать при входе в систему", False)
+        # Автозапуском ведает ЯДРО: при входе в систему подниматься должно
+        # оно, а не окно. Спрашиваем его же.
+        bg(self._load_autostart)
+
+        self.l_err = Gtk.Label(xalign=0, wrap=True)
+        self.l_err.add_css_class("status")
+        box.append(self.l_err)
+
+        buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        buttons.set_margin_top(6)
+        b_clear = Gtk.Button(label="Очистить историю")
+        b_clear.connect("clicked", self.on_clear)
+        b_quit = Gtk.Button(label="Остановить LanChat")
+        b_quit.add_css_class("destructive-action")
+        b_quit.connect("clicked", self.on_quit_core)
+        spacer = Gtk.Box(hexpand=True)
+        self.b_save = Gtk.Button(label="Сохранить")
+        self.b_save.add_css_class("suggested-action")
+        self.b_save.connect("clicked", self.on_save)
+        for w in (b_clear, b_quit, spacer, self.b_save):
+            buttons.append(w)
+        box.append(buttons)
+
+    # --- поля
+
+    def _field(self, box, caption, value, button=None, on_click=None):
+        box.append(self._caption(caption))
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        entry = Gtk.Entry(text=value or "", hexpand=True)
+        row.append(entry)
+        if button:
+            b = Gtk.Button(label=button)
+            b.connect("clicked", on_click)
+            row.append(b)
+        box.append(row)
+        return entry
+
+    def _caption(self, text):
+        label = Gtk.Label(label=text, xalign=0)
+        label.add_css_class("muted")
+        return label
+
+    def _switch(self, box, caption, value):
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        label = Gtk.Label(label=caption, xalign=0, hexpand=True)
+        switch = Gtk.Switch(active=value, halign=Gtk.Align.END)
+        row.append(label)
+        row.append(switch)
+        box.append(row)
+        return switch
+
+    def _load_autostart(self):
+        try:
+            on = self.api.autostart()
+            ui(self.sw_auto.set_active, on)
+        except ApiError:
+            ui(self.sw_auto.set_sensitive, False)
+
+    # --- кнопки
+
+    def on_copy_secret(self, *_):
+        # Единственное место, где буфер пишется напрямую: код сети нужен на
+        # ДРУГОМ компьютере, где он ещё не совпадает, — синхронизировать
+        # его через сеть в этот момент всё равно некому.
+        text = self.f_secret.get_text()
+        try:
+            clipboard = Gdk.Display.get_default().get_clipboard()
+            try:
+                clipboard.set_text(text)
+            except AttributeError:
+                clipboard.set_content(Gdk.ContentProvider.new_for_value(text))
+            self.l_err.set_text("Код скопирован — вставьте его на втором компьютере")
+        except Exception as e:
+            self.l_err.set_text(str(e))
+
+    def on_open_dir(self, *_):
+        bg(lambda: self._quiet(self.api.open_downloads))
+
+    def on_clear(self, *_):
+        def yes():
+            try:
+                self.api.clear()
+                ui(self.parent.reset, [])
+                ui(self.close)
+            except ApiError as e:
+                ui(self.l_err.set_text, str(e))
+
+        self._confirm("Очистить историю сообщений?", "", lambda: bg(yes))
+
+    def on_quit_core(self, *_):
+        # Приложение спрашиваем у окна: сам диалог — обычное Gtk.Window,
+        # оно к Gtk.Application не привязано и вернуло бы None.
+        app = self.parent.get_application()
+
+        def yes():
+            try:
+                self.api.quit_core()
+            except ApiError:
+                # Ядро могло закрыть соединение раньше, чем ответило.
+                pass
+            ui(app.quit)
+
+        self._confirm(
+            "Остановить LanChat на этом компьютере?",
+            "Обмен буфером и файлами прекратится до следующего запуска.",
+            lambda: bg(yes))
+
+    def on_save(self, *_):
+        self.b_save.set_sensitive(False)
+        name = self.f_name.get_text().strip()
+        secret = self.f_secret.get_text().strip()
+        directory = self.f_dir.get_text().strip()
+        sync = self.sw_sync.get_active()
+        autostart = self.sw_auto.get_active()
+        # Доступность переключателя тоже снимаем здесь: в рабочем потоке
+        # спрашивать виджет нельзя, а ответ решает, трогать ли автозапуск.
+        autostart_known = self.sw_auto.get_sensitive()
+        beep = bool((self.parent.state or {}).get("beep"))
+
+        def work():
+            try:
+                state = self.api.save_settings(name, secret, directory, sync, beep)
+                ui(self.parent.set_state, state)
+                if autostart_known:
+                    self.api.set_autostart(autostart)
+                ui(self.close)
+            except ApiError as e:
+                ui(self.l_err.set_text, str(e))
+                ui(self.b_save.set_sensitive, True)
+
+        bg(work)
+
+    # --- мелочи
+
+    def _quiet(self, fn):
+        try:
+            fn()
+        except ApiError as e:
+            ui(self.l_err.set_text, str(e))
+
+    def _confirm(self, question, detail, on_yes):
+        dialog = Gtk.MessageDialog(
+            transient_for=self, modal=True,
+            message_type=Gtk.MessageType.QUESTION,
+            buttons=Gtk.ButtonsType.YES_NO, text=question)
+        if detail:
+            dialog.set_property("secondary-text", detail)
+
+        def answer(d, response):
+            d.destroy()
+            if response == Gtk.ResponseType.YES:
+                on_yes()
+
+        dialog.connect("response", answer)
+        dialog.present()
+
+
+# ────────────────────────────────────────────────────────────────── приложение
+
+
+class LanChatApp(Gtk.Application):
+    """Единственный экземпляр: второй запуск не поднимает второе окно, а
+    показывает уже открытое — этим занимается сам GApplication."""
+
+    def __init__(self):
+        super().__init__(application_id=APP_ID,
+                         flags=Gio.ApplicationFlags.FLAGS_NONE)
+        self.api = Api()
+        self.window = None
+        self.alive = True
+
+    def do_activate(self):
+        if self.window is not None:
+            self.window.present()
+            return
+        install_css()
+        self.window = ChatWindow(self, self.api)
+        self.window.present()
+        self.connect("shutdown", lambda *_: setattr(self, "alive", False))
+        bg(self._start)
+
+    # --- жизненный цикл соединения с ядром
+
+    def _start(self):
+        problem = ensure_core(self.api)
+        if problem:
+            ui(self._fail, problem)
+            return
+        self._reload()
+        self._listen_loop()
+
+    def _fail(self, text):
+        dialog = Gtk.MessageDialog(
+            transient_for=self.window, modal=True,
+            message_type=Gtk.MessageType.WARNING,
+            buttons=Gtk.ButtonsType.CLOSE, text="LanChat — ядро не отвечает")
+        dialog.set_property("secondary-text", text)
+        dialog.connect("response", lambda d, _r: d.destroy())
+        dialog.present()
+
+    def _reload(self):
+        try:
+            s = self.api.state()
+        except ApiError as e:
+            ui(self.window.status, str(e))
+            return
+        ui(self.window.set_state, s.get("state") or {})
+        ui(self.window.reset, s.get("history") or [])
+
+    def _listen_loop(self):
+        """Держит поток событий. Обрыв — штатное состояние: ядро могли
+        перезапустить. После переподключения состояние перечитывается
+        целиком, потому что пропущенные события не повторяются."""
+        broken = False
+        while self.alive:
+            try:
+                if broken:
+                    self._reload()
+                    broken = False
+                self.api.listen(self._on_event, lambda: self.alive)
+            except Exception:
+                pass                      # ядро недоступно — попробуем снова
+            broken = True
+            time.sleep(1.5)
+
+    def _on_event(self, ev):
+        kind = ev.get("type")
+        if kind == "msg" and ev.get("msg"):
+            ui(self.window.apply_msg, ev["msg"])
+        elif kind == "peers":
+            ui(self.window.set_peers, ev.get("peers") or [])
+        elif kind == "state":
+            if ev.get("state"):
+                ui(self.window.set_state, ev["state"])
+            else:
+                bg(self._reload)
+
+
+def main():
+    app = LanChatApp()
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

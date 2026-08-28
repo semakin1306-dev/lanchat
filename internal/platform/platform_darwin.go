@@ -21,6 +21,12 @@ func Tell(title, text string) {
 	fmt.Println(text)
 }
 
+// ReopenIsSafe: можно ли звать OpenChat, когда окно уже открыто.
+//
+// Под macOS своего окна пока нет, а браузер на повторный запуск открывает
+// вторую копию. Значит нет.
+func ReopenIsSafe() bool { return false }
+
 // OpenChat открывает окно чата. Chrome/Edge в режиме --app дают окно без
 // вкладок; если их нет, отдаём URL системе — откроется браузером по
 // умолчанию, включая Safari.

@@ -90,6 +90,13 @@ func InstallDesktopIntegration() (string, error) {
 const runKey = `Software\Microsoft\Windows\CurrentVersion\Run`
 const runValue = "LanChat"
 
+// ReopenIsSafe: можно ли звать OpenChat, когда окно уже открыто.
+//
+// Под Windows — нет. Клиент WPF единственным экземпляром себя не объявляет,
+// и повторный запуск дал бы второе окно на то же состояние. Решение «окно
+// уже есть» принимает ядро по числу подписчиков потока.
+func ReopenIsSafe() bool { return false }
+
 // OpenChat открывает окно чата. Chrome/Edge в режиме --app дают окно без
 // адресной строки и вкладок — оно выглядит как отдельная программа,
 // а не как «ещё одна вкладка, которую я закрою и не замечу».

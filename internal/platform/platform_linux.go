@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 )
 
 // Tell печатает сообщение в терминал — под Linux сборка консольная,
@@ -16,9 +17,59 @@ func Tell(title, text string) {
 	fmt.Println(text)
 }
 
-// OpenChat открывает окно чата. Chromium-браузеры в режиме --app дают окно
-// без вкладок — ближе всего к «отдельному приложению» без Electron.
+// clientName — окно чата на GTK. Ставится рядом с ядром, отдельным именем:
+// одна папка, но разные файлы, и путать их незачем.
+const clientName = "lanchat-gtk"
+
+// nativeClientPath возвращает путь к окну на GTK или пустую строку.
+//
+// Установщик кладёт клиента только тогда, когда GTK 4 для Python на месте,
+// поэтому наличие файла и означает «его можно запускать». Проверять GTK
+// отсюда было бы дороже и всё равно ненадёжно: ядро может работать службой,
+// у которой другое окружение.
+func nativeClientPath() string {
+	var candidates []string
+	if exe, err := os.Executable(); err == nil {
+		candidates = append(candidates, filepath.Join(filepath.Dir(exe), clientName))
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		candidates = append(candidates, filepath.Join(home, ".local", "bin", clientName))
+	}
+	if p, err := exec.LookPath(clientName); err == nil {
+		candidates = append(candidates, p)
+	}
+	for _, p := range candidates {
+		if st, err := os.Stat(p); err == nil && !st.IsDir() && st.Mode()&0o111 != 0 {
+			return p
+		}
+	}
+	return ""
+}
+
+// ReopenIsSafe: можно ли звать OpenChat, когда окно уже открыто.
+//
+// Под Linux — да, если стоит клиент на GTK: он единственный экземпляр по
+// построению (GApplication), и повторный запуск не создаёт второе окно, а
+// поднимает уже открытое. Это заодно чинит щелчок по ярлыку, когда окно
+// просто оказалось за другими окнами. Браузерный запасной путь такого не
+// умеет, поэтому без клиента ответ отрицательный.
+func ReopenIsSafe() bool { return nativeClientPath() != "" }
+
+// OpenChat открывает окно чата. Сначала — своё окно на GTK; если его нет,
+// Chromium-браузеры в режиме --app дают окно без вкладок, что ближе всего
+// к «отдельному приложению» без Electron.
 func OpenChat(url string) error {
+	if client := nativeClientPath(); client != "" {
+		cmd := exec.Command(client)
+		// Новый сеанс: ядро часто работает службой systemd, и без отрыва
+		// окно попало бы в её cgroup — остановка службы убивала бы окно, а
+		// перезапуск ядра закрывал бы чат прямо под руками.
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		if err := cmd.Start(); err == nil {
+			go cmd.Wait()
+			return nil
+		}
+	}
 	for _, exe := range []string{
 		"google-chrome", "google-chrome-stable", "chromium", "chromium-browser",
 		"brave-browser", "microsoft-edge",
@@ -30,7 +81,7 @@ func OpenChat(url string) error {
 			// имя LanChat и нашу иконку. Системного трея в GNOME нет, так
 			// что это и есть «иконка приложения» на Linux.
 			cmd := exec.Command(path, "--app="+url, "--window-size=520,760",
-				"--class="+wmClass, "--name="+wmClass)
+				"--class="+appID, "--name="+appID)
 			if err := cmd.Start(); err == nil {
 				go cmd.Wait()
 				return nil
@@ -61,10 +112,22 @@ var iconPNG []byte
 // GNOME рисует шестерёнку: имя иконки он ищет в темах hicolor.
 const iconName = "lanchat"
 
-// wmClass связывает окно чата с ярлыком: браузер запускается с этим
-// WM_CLASS, а .desktop объявляет его в StartupWMClass. Иначе окно висит в
-// доке отдельным безымянным окном Chromium.
-const wmClass = "LanChat"
+// appID связывает окно чата с ярлыком, и обе ветки сразу.
+//
+// Окно на GTK объявляет его своим application_id, а GNOME ищет ярлык с тем
+// же именем файла — отсюда обратно-доменная форма и точное совпадение с
+// именем .desktop. Браузерный запасной путь запускается с --class=appID,
+// и то же значение стоит в StartupWMClass для X11. Без этого окно висит в
+// доке безымянным окном Chromium с шестерёнкой вместо иконки.
+const appID = "ru.recca.LanChat"
+
+// desktopFile — имя ярлыка. Обязано совпадать с appID: по нему GNOME
+// сопоставляет окно с приложением.
+const desktopFile = appID + ".desktop"
+
+// legacyDesktopFile — как ярлык звался до появления окна на GTK. Удаляется
+// при установке: иначе в меню приложений оказалось бы два LanChat.
+const legacyDesktopFile = "lanchat.desktop"
 
 // InstallIcon кладёт PNG в пользовательскую тему hicolor и обновляет кеш.
 // Возвращает имя, которое надо писать в Icon=, — либо абсолютный путь,
@@ -166,10 +229,15 @@ func InstallLauncher() (string, error) {
 		return "", err
 	}
 	home, _ := os.UserHomeDir()
-	path := filepath.Join(home, ".local", "share", "applications", "lanchat.desktop")
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Join(home, ".local", "share", "applications")
+	path := filepath.Join(dir, desktopFile)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
+	// Ярлык прошлых версий убираем здесь же: он указывает на то же ядро, и
+	// оставленный рядом дал бы второй одинаковый пункт в меню приложений.
+	os.Remove(filepath.Join(dir, legacyDesktopFile))
+
 	body := fmt.Sprintf(`[Desktop Entry]
 Type=Application
 Name=LanChat
@@ -180,7 +248,7 @@ Terminal=false
 Categories=Network;Utility;
 Keywords=буфер;clipboard;чат;файлы;
 StartupWMClass=%s
-`, exe, InstallIcon(), wmClass)
+`, exe, InstallIcon(), appID)
 	return path, os.WriteFile(path, []byte(body), 0o644)
 }
 

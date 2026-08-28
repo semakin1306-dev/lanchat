@@ -50,6 +50,17 @@ foreach ($t in $targets) {
 
 Remove-Item Env:GOOS, Env:GOARCH, Env:CGO_ENABLED
 
+# Окно чата для Ubuntu — скрипт на Python с GTK, собирать нечего. Кладём в
+# dist, чтобы установщик нашёл его рядом с бинарником и не заставлял
+# копировать на ноутбук два файла из разных мест.
+#
+# Переводы строк принудительно LF: с CRLF Ubuntu спотыкается на строке с
+# shebang («bad interpreter: /usr/bin/env python3^M»), и сообщение об ошибке
+# на кодировку никак не намекает.
+Write-Host "кладу окно чата для Ubuntu..." -ForegroundColor Cyan
+$gui = Get-Content clients\linux\lanchat-gtk -Raw
+[IO.File]::WriteAllText("$PSScriptRoot\dist\lanchat-gtk", ($gui -replace "`r`n", "`n"), (New-Object Text.UTF8Encoding $false))
+
 # Нативное окно для Windows. Собирается, если найден SDK .NET; без него
 # ядро просто откроет окно в браузере — запасной путь никуда не делся.
 $dotnet = @(
@@ -74,7 +85,7 @@ Get-ChildItem dist | ForEach-Object {
 Write-Host ""
 Write-Host "Готово." -ForegroundColor Green
 Write-Host "  Windows: .\install-windows.ps1"
-Write-Host "  Ubuntu:  bash install-linux.sh   (нужен lanchat-linux-amd64 или -arm64)"
+Write-Host "  Ubuntu:  bash install-linux.sh   (нужны lanchat-linux-amd64 и lanchat-gtk)"
 Write-Host "  macOS:   bash install-macos.sh   (нужен lanchat-macos-arm64 или -amd64)"
 Write-Host ""
 Write-Host "  macOS-сборки НЕ проверялись на живом Mac." -ForegroundColor Yellow

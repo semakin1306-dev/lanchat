@@ -30,11 +30,16 @@ else
 fi
 # Процесс мог быть запущен руками, мимо systemd.
 if pkill -x lanchat 2>/dev/null; then gone "запущенный процесс lanchat"; fi
+# Окно чата — скрипт на Python, в списке процессов оно зовётся python3,
+# поэтому ищем по строке запуска.
+if pkill -f "$HOME/.local/bin/lanchat-gtk" 2>/dev/null; then gone "открытое окно чата"; fi
 
 # --- 2. файлы автозапуска и ярлыки
 say "убираю ярлыки и автозапуск"
 drop "$HOME/.config/systemd/user/lanchat.service"
 drop "$HOME/.config/autostart/lanchat.desktop"
+drop "$HOME/.local/share/applications/ru.recca.LanChat.desktop"
+# Имя ярлыка до появления окна на GTK.
 drop "$HOME/.local/share/applications/lanchat.desktop"
 
 # --- 3. иконка
@@ -44,6 +49,7 @@ drop "$HOME/.local/share/icons/hicolor/256x256/apps/lanchat.png"
 # --- 4. бинарник
 say "убираю программу"
 drop "$HOME/.local/bin/lanchat"
+drop "$HOME/.local/bin/lanchat-gtk"
 # Копии, оставшиеся от ручной установки в других местах.
 for extra in "$HOME/lanchat" "$HOME/Downloads/lanchat-linux-amd64" "$HOME/tools/lanchat/lanchat-linux-amd64"; do
     [ -e "$extra" ] && drop "$extra"
@@ -70,9 +76,11 @@ command -v gtk-update-icon-cache >/dev/null 2>&1 && \
 say "проверка"
 LEFT=0
 for p in "$HOME/.local/bin/lanchat" \
+         "$HOME/.local/bin/lanchat-gtk" \
          "$HOME/.config/systemd/user/lanchat.service" \
          "$HOME/.config/autostart/lanchat.desktop" \
          "$HOME/.local/share/applications/lanchat.desktop" \
+         "$HOME/.local/share/applications/ru.recca.LanChat.desktop" \
          "$HOME/.local/share/icons/hicolor/256x256/apps/lanchat.png"; do
     if [ -e "$p" ]; then printf '\033[33m!!\033[0m осталось: %s\n' "$p"; LEFT=1; fi
 done
